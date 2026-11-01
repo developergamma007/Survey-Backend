@@ -535,6 +535,10 @@ class SurveyUserListItem(BaseModel):
     disabled: bool
 
 
+class SurveyorEntryCountOut(BaseModel):
+    entry_count: int
+
+
 @app.get("/api/survey-users", response_model=List[SurveyUserListItem])
 def list_survey_users(current_user: auth.User = Depends(auth.require_responses_admin)):
     db = auth.AuthSessionLocal()
@@ -559,6 +563,29 @@ def list_survey_users(current_user: auth.User = Depends(auth.require_responses_a
                 )
             )
         return result
+    finally:
+        db.close()
+
+
+@app.get("/api/my-survey-entry-count", response_model=SurveyorEntryCountOut)
+def get_my_survey_entry_count(current_user: auth.User = Depends(auth.get_current_user)):
+    """Return only the signed-in field surveyor's completed survey count."""
+    profile = auth.get_user_profile(current_user.username)
+    if not profile or profile.is_admin:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Surveyor access required")
+
+    mobile = auth.normalize_mobile(profile.mobile)
+    if not mobile:
+        return SurveyorEntryCountOut(entry_count=0)
+
+    db: Session = SessionLocal()
+    try:
+        count = (
+            db.query(func.count(SurveyResponse.id))
+            .filter(SurveyResponse.surveyor_mobile == mobile)
+            .scalar()
+        )
+        return SurveyorEntryCountOut(entry_count=int(count or 0))
     finally:
         db.close()
 

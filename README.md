@@ -21,10 +21,10 @@ Survey audio is uploaded separately via `POST /api/surveys/upload-audio` (multip
 **nginx** defaults to `client_max_body_size 1m`, which causes **413 Payload Too Large** before FastAPI receives the audio. Add inside your API `server` or `location` block:
 
 ```nginx
-client_max_body_size 25m;
-client_body_timeout 120s;
-proxy_read_timeout 120s;
-proxy_send_timeout 120s;
+client_max_body_size 200m;
+client_body_timeout 900s;
+proxy_read_timeout 900s;
+proxy_send_timeout 900s;
 ```
 
 Then validate and reload nginx:
@@ -34,7 +34,7 @@ sudo nginx -t
 sudo systemctl reload nginx
 ```
 
-`deploy/nginx-survey-backend.conf` has a ready-to-copy location block for the production proxy. Ensure S3 env vars are set in `.env` (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `S3_BUCKET_NAME`). The app also enforces `MAX_AUDIO_UPLOAD_BYTES` (default `26214400`, 25 MB), so keep nginx at or above that value.
+`deploy/nginx-survey-backend.conf` has a ready-to-copy location block for the production proxy. Ensure S3 env vars are set in `.env` (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `S3_BUCKET_NAME`). The app also enforces `MAX_AUDIO_UPLOAD_BYTES` (default `157286400`, 150 MB), so keep nginx at or above that value. The larger proxy limit accounts for base64 payload overhead when clients submit recorded audio with the survey.
 
 ## Production (PM2 + nginx on port 8000)
 
