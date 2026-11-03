@@ -389,6 +389,8 @@ class FormConfigOut(BaseModel):
     voterFields: dict[str, bool]
     enableVoterSearch: bool
     manualEntryWhenApiEmpty: bool
+    # Where GET /api/survey-form-config values came from: ward | assembly | global | defaults
+    resolvedFrom: str | None = None
 
 
 class FormConfigUpdate(BaseModel):
@@ -396,6 +398,9 @@ class FormConfigUpdate(BaseModel):
     voterFields: dict[str, bool] | None = None
     enableVoterSearch: bool | None = None
     manualEntryWhenApiEmpty: bool | None = None
+    # Admin PUT: scope in body so proxies cannot drop query params (ward vs assembly vs global).
+    scope_assembly_no: int | None = None
+    scope_ward_id: int | None = None
 
 
 def init_db() -> None:
@@ -518,6 +523,26 @@ def _resolve_form_config(
     return form_config.resolve_scoped_config(global_cfg, assembly_cfg, ward_cfg)
 
 
+def _form_config_resolved_from(
+    db: Session,
+    assembly_no: int | None = None,
+    ward_id: int | None = None,
+) -> str:
+    resolved_assembly = assembly_no
+    if ward_id is not None:
+        ward = db.query(Ward).filter(Ward.id == ward_id).first()
+        if ward and ward.assembly_no is not None:
+            resolved_assembly = ward.assembly_no
+        if _load_ward_form_config(db, ward_id) is not None:
+            return "ward"
+    if resolved_assembly is not None and _load_assembly_form_config(db, resolved_assembly) is not None:
+        return "assembly"
+    row = db.query(SurveyFormConfigRow).filter(SurveyFormConfigRow.id == 1).first()
+    if row and row.config_json:
+        return "global"
+    return "defaults"
+
+
 def _save_scoped_form_config(
     db: Session,
     config: dict,
@@ -596,10 +621,13 @@ def _ensure_form_config_scope_table() -> None:
                     """
                 )
             )
+            # Replace legacy non-partial indexes that blocked multiple ward rows per assembly.
+            conn.execute(text("DROP INDEX IF EXISTS survey.uq_survey_form_config_assembly"))
+            conn.execute(text("DROP INDEX IF EXISTS survey.uq_survey_form_config_ward"))
             conn.execute(
                 text(
                     """
-                    CREATE UNIQUE INDEX IF NOT EXISTS uq_survey_form_config_assembly
+                    CREATE UNIQUE INDEX uq_survey_form_config_assembly
                     ON survey.survey_form_config_scope (assembly_no)
                     WHERE ward_id IS NULL AND assembly_no IS NOT NULL;
                     """
@@ -608,7 +636,7 @@ def _ensure_form_config_scope_table() -> None:
             conn.execute(
                 text(
                     """
-                    CREATE UNIQUE INDEX IF NOT EXISTS uq_survey_form_config_ward
+                    CREATE UNIQUE INDEX uq_survey_form_config_ward
                     ON survey.survey_form_config_scope (ward_id)
                     WHERE ward_id IS NOT NULL;
                     """
@@ -907,7 +935,8 @@ def get_survey_form_config(
     db: Session = SessionLocal()
     try:
         cfg = _resolve_form_config(db, assembly_no=assembly_no, ward_id=ward_id)
-        return FormConfigOut(**cfg)
+        source = _form_config_resolved_from(db, assembly_no=assembly_no, ward_id=ward_id)
+        return FormConfigOut(**cfg, resolvedFrom=source)
     finally:
         db.close()
 
@@ -921,14 +950,22 @@ def update_survey_form_config(
 ):
     db: Session = SessionLocal()
     try:
-        normalized = form_config.config_from_update(payload.model_dump(exclude_unset=True))
+        raw = payload.model_dump(exclude_unset=True)
+        scope_ward = raw.pop("scope_ward_id", None)
+        scope_asm = raw.pop("scope_assembly_no", None)
+        if scope_ward is None:
+            scope_ward = ward_id
+        if scope_asm is None:
+            scope_asm = assembly_no
+        normalized = form_config.config_from_update(raw)
         saved = _save_scoped_form_config(
             db,
             normalized,
-            assembly_no=assembly_no,
-            ward_id=ward_id,
+            assembly_no=scope_asm,
+            ward_id=scope_ward,
         )
-        return FormConfigOut(**saved)
+        source = _form_config_resolved_from(db, assembly_no=scope_asm, ward_id=scope_ward)
+        return FormConfigOut(**saved, resolvedFrom=source)
     finally:
         db.close()
 
