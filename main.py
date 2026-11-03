@@ -202,8 +202,15 @@ class QuestionCreate(BaseModel):
     options: str
 
 
+class AssemblyCreate(BaseModel):
+    assembly_no: int
+    assembly_name_en: str
+    assembly_name_local: str | None = None
+
+
 class WardCreate(BaseModel):
     ward_name_en: str
+    assembly_no: int | None = None
 
 
 class BoothCreate(BaseModel):
@@ -854,6 +861,35 @@ def get_assemblies():
         db.close()
 
 
+@app.post("/api/assemblies", response_model=AssemblyOut)
+def create_assembly(payload: AssemblyCreate):
+    """Create a new assembly, or update its name if assembly_no already exists."""
+    db: Session = SessionLocal()
+    try:
+        existing = db.query(Assembly).filter(Assembly.assembly_no == payload.assembly_no).first()
+        if existing:
+            existing.assembly_name_en = payload.assembly_name_en
+            if payload.assembly_name_local is not None:
+                existing.assembly_name_local = payload.assembly_name_local
+            db.commit()
+            db.refresh(existing)
+            return existing
+        assembly = Assembly(
+            assembly_no=payload.assembly_no,
+            assembly_name_en=payload.assembly_name_en,
+            assembly_name_local=payload.assembly_name_local,
+        )
+        db.add(assembly)
+        db.commit()
+        db.refresh(assembly)
+        return assembly
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(e))
+    finally:
+        db.close()
+
+
 @app.get("/api/wards", response_model=List[WardOut])
 def get_wards(assembly_no: int | None = None):
     """Get wards, optionally filtered by assembly_no."""
@@ -871,7 +907,10 @@ def get_wards(assembly_no: int | None = None):
 def create_ward(payload: WardCreate):
     db: Session = SessionLocal()
     try:
-        ward = Ward(ward_name_en=payload.ward_name_en)
+        ward = Ward(
+            ward_name_en=payload.ward_name_en,
+            assembly_no=payload.assembly_no,
+        )
         db.add(ward)
         db.commit()
         db.refresh(ward)
