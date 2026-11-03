@@ -56,3 +56,32 @@ def parse_form_config_json(value: str | None) -> dict:
 
 def dump_form_config_json(config: dict) -> str:
     return json.dumps(normalize_form_config(config), separators=(",", ":"))
+
+
+def resolve_scoped_config(
+    global_cfg: dict | None,
+    assembly_cfg: dict | None,
+    ward_cfg: dict | None,
+) -> dict:
+    """Fallback chain: ward → assembly → global → defaults (not a deep merge)."""
+    if ward_cfg is not None:
+        return normalize_form_config(ward_cfg)
+    if assembly_cfg is not None:
+        return normalize_form_config(assembly_cfg)
+    if global_cfg is not None:
+        return normalize_form_config(global_cfg)
+    return normalize_form_config(None)
+
+
+def config_from_update(payload: dict) -> dict:
+    """Build a full config document from a PUT body."""
+    raw: dict = {}
+    if payload.get("surveyorFields") is not None:
+        raw["surveyorFields"] = payload["surveyorFields"]
+    if payload.get("voterFields") is not None:
+        raw["voterFields"] = payload["voterFields"]
+    if payload.get("enableVoterSearch") is not None:
+        raw["enableVoterSearch"] = payload["enableVoterSearch"]
+    if payload.get("manualEntryWhenApiEmpty") is not None:
+        raw["manualEntryWhenApiEmpty"] = payload["manualEntryWhenApiEmpty"]
+    return normalize_form_config(raw)

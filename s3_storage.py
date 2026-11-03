@@ -142,6 +142,20 @@ def upload_survey_audio(audio_base64: str) -> str:
     return object_key
 
 
+def fetch_audio_object(object_key: str) -> Tuple[bytes, str]:
+    """Download object bytes from S3 for authenticated admin download."""
+    if not is_configured():
+        raise RuntimeError("S3 is not configured")
+    _, BotoCoreError, ClientError = _import_boto3()
+    try:
+        resp = _client().get_object(Bucket=_bucket(), Key=object_key)
+        body = resp["Body"].read()
+        content_type = (resp.get("ContentType") or "application/octet-stream").split(";")[0].strip()
+        return body, content_type
+    except (BotoCoreError, ClientError) as exc:
+        raise RuntimeError(f"S3 download failed: {exc}") from exc
+
+
 def get_playback_url(object_key: str, expires_in: int = 3600) -> str:
     """Return a public or presigned URL for playback."""
     public_base = os.getenv("S3_PUBLIC_BASE_URL", "").strip()

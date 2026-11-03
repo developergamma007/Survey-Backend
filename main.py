@@ -3,8 +3,9 @@ import re
 from datetime import datetime, timedelta
 from typing import List
 
-from fastapi import FastAPI, Depends, File, HTTPException, UploadFile, status
+from fastapi import FastAPI, Depends, File, HTTPException, Query, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response
 from fastapi.security import OAuth2PasswordRequestForm
 from pydantic import BaseModel, field_validator
 from sqlalchemy import Column, DateTime, Float, ForeignKey, Integer, String, Text, create_engine, func, or_, text
@@ -135,6 +136,18 @@ class SurveyFormConfigRow(Base):
     __table_args__ = {"schema": "survey"}
 
     id = Column(Integer, primary_key=True)
+    config_json = Column(Text, nullable=False)
+
+
+class SurveyFormConfigScope(Base):
+    """Per-assembly or per-ward form field visibility (overrides global config)."""
+
+    __tablename__ = "survey_form_config_scope"
+    __table_args__ = {"schema": "survey"}
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    assembly_no = Column(Integer, nullable=True, index=True)
+    ward_id = Column(Integer, nullable=True, index=True)
     config_json = Column(Text, nullable=False)
 
 
@@ -451,11 +464,158 @@ def _ensure_form_config_table() -> None:
         print(f"Warning: Could not ensure survey_form_config table: {e}")
 
 
-def _load_form_config(db: Session) -> dict:
+def _load_global_form_config(db: Session) -> dict:
     row = db.query(SurveyFormConfigRow).filter(SurveyFormConfigRow.id == 1).first()
     if not row:
         return form_config.normalize_form_config(None)
     return form_config.parse_form_config_json(row.config_json)
+
+
+def _load_assembly_form_config(db: Session, assembly_no: int) -> dict | None:
+    row = (
+        db.query(SurveyFormConfigScope)
+        .filter(
+            SurveyFormConfigScope.assembly_no == assembly_no,
+            SurveyFormConfigScope.ward_id.is_(None),
+        )
+        .first()
+    )
+    if not row:
+        return None
+    return form_config.parse_form_config_json(row.config_json)
+
+
+def _load_ward_form_config(db: Session, ward_id: int) -> dict | None:
+    row = (
+        db.query(SurveyFormConfigScope)
+        .filter(SurveyFormConfigScope.ward_id == ward_id)
+        .first()
+    )
+    if not row:
+        return None
+    return form_config.parse_form_config_json(row.config_json)
+
+
+def _resolve_form_config(
+    db: Session,
+    assembly_no: int | None = None,
+    ward_id: int | None = None,
+) -> dict:
+    resolved_assembly = assembly_no
+    if ward_id is not None:
+        ward = db.query(Ward).filter(Ward.id == ward_id).first()
+        if ward and ward.assembly_no is not None:
+            resolved_assembly = ward.assembly_no
+
+    global_cfg = _load_global_form_config(db)
+    assembly_cfg = (
+        _load_assembly_form_config(db, resolved_assembly)
+        if resolved_assembly is not None
+        else None
+    )
+    ward_cfg = _load_ward_form_config(db, ward_id) if ward_id is not None else None
+
+    return form_config.resolve_scoped_config(global_cfg, assembly_cfg, ward_cfg)
+
+
+def _save_scoped_form_config(
+    db: Session,
+    config: dict,
+    assembly_no: int | None = None,
+    ward_id: int | None = None,
+) -> dict:
+    serialized = form_config.dump_form_config_json(config)
+
+    if ward_id is not None:
+        ward = db.query(Ward).filter(Ward.id == ward_id).first()
+        if not ward:
+            raise HTTPException(status_code=404, detail="Ward not found")
+        asm_no = assembly_no if assembly_no is not None else ward.assembly_no
+        row = (
+            db.query(SurveyFormConfigScope)
+            .filter(SurveyFormConfigScope.ward_id == ward_id)
+            .first()
+        )
+        if row:
+            row.config_json = serialized
+            row.assembly_no = asm_no
+        else:
+            db.add(
+                SurveyFormConfigScope(
+                    assembly_no=asm_no,
+                    ward_id=ward_id,
+                    config_json=serialized,
+                )
+            )
+        db.commit()
+        return config
+
+    if assembly_no is not None:
+        row = (
+            db.query(SurveyFormConfigScope)
+            .filter(
+                SurveyFormConfigScope.assembly_no == assembly_no,
+                SurveyFormConfigScope.ward_id.is_(None),
+            )
+            .first()
+        )
+        if row:
+            row.config_json = serialized
+        else:
+            db.add(
+                SurveyFormConfigScope(
+                    assembly_no=assembly_no,
+                    ward_id=None,
+                    config_json=serialized,
+                )
+            )
+        db.commit()
+        return config
+
+    row = db.query(SurveyFormConfigRow).filter(SurveyFormConfigRow.id == 1).first()
+    if row:
+        row.config_json = serialized
+    else:
+        db.add(SurveyFormConfigRow(id=1, config_json=serialized))
+    db.commit()
+    return config
+
+
+def _ensure_form_config_scope_table() -> None:
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    """
+                    CREATE TABLE IF NOT EXISTS survey.survey_form_config_scope (
+                        id SERIAL PRIMARY KEY,
+                        assembly_no INTEGER,
+                        ward_id INTEGER,
+                        config_json TEXT NOT NULL
+                    );
+                    """
+                )
+            )
+            conn.execute(
+                text(
+                    """
+                    CREATE UNIQUE INDEX IF NOT EXISTS uq_survey_form_config_assembly
+                    ON survey.survey_form_config_scope (assembly_no)
+                    WHERE ward_id IS NULL AND assembly_no IS NOT NULL;
+                    """
+                )
+            )
+            conn.execute(
+                text(
+                    """
+                    CREATE UNIQUE INDEX IF NOT EXISTS uq_survey_form_config_ward
+                    ON survey.survey_form_config_scope (ward_id)
+                    WHERE ward_id IS NOT NULL;
+                    """
+                )
+            )
+    except Exception as e:
+        print(f"Warning: Could not ensure survey_form_config_scope table: {e}")
 
 
 @app.on_event("startup")
@@ -463,6 +623,7 @@ def on_startup() -> None:
     _ensure_audio_url_column()
     _ensure_survey_user_profile_columns()
     _ensure_form_config_table()
+    _ensure_form_config_scope_table()
     if not _db_startup_enabled():
         print("[startup] RUN_DB_MIGRATIONS=false — using existing remote schema (no local migrate/create).")
         return
@@ -695,11 +856,57 @@ def get_response_audio(
         db.close()
 
 
-@app.get("/api/survey-form-config", response_model=FormConfigOut)
-def get_survey_form_config():
+@app.get("/api/responses/{survey_id}/audio/download")
+def download_response_audio(
+    survey_id: int,
+    current_user: auth.User = Depends(auth.require_responses_admin),
+):
     db: Session = SessionLocal()
     try:
-        cfg = _load_form_config(db)
+        survey = db.query(SurveyResponse).filter(SurveyResponse.id == survey_id).first()
+        if not survey:
+            raise HTTPException(status_code=404, detail="Survey not found")
+
+        if survey.audio_url:
+            try:
+                audio_bytes, content_type = s3_storage.fetch_audio_object(survey.audio_url)
+            except Exception as exc:
+                raise HTTPException(status_code=500, detail=f"Could not download audio: {exc}") from exc
+            ext = survey.audio_url.rsplit(".", 1)[-1] if "." in survey.audio_url else "webm"
+            filename = f"survey-{survey_id}.{ext}"
+            return Response(
+                content=audio_bytes,
+                media_type=content_type,
+                headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+            )
+
+        if survey.audio_base64 and len(survey.audio_base64.strip()) > 50:
+            try:
+                audio_bytes, content_type = s3_storage.parse_audio_base64(survey.audio_base64)
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid legacy audio: {exc}") from exc
+            ext = s3_storage._extension_for_content_type(content_type)
+            return Response(
+                content=audio_bytes,
+                media_type=content_type,
+                headers={
+                    "Content-Disposition": f'attachment; filename="survey-{survey_id}.{ext}"',
+                },
+            )
+
+        raise HTTPException(status_code=404, detail="No audio for this survey")
+    finally:
+        db.close()
+
+
+@app.get("/api/survey-form-config", response_model=FormConfigOut)
+def get_survey_form_config(
+    assembly_no: int | None = Query(None),
+    ward_id: int | None = Query(None),
+):
+    db: Session = SessionLocal()
+    try:
+        cfg = _resolve_form_config(db, assembly_no=assembly_no, ward_id=ward_id)
         return FormConfigOut(**cfg)
     finally:
         db.close()
@@ -708,28 +915,20 @@ def get_survey_form_config():
 @app.put("/api/survey-form-config", response_model=FormConfigOut)
 def update_survey_form_config(
     payload: FormConfigUpdate,
+    assembly_no: int | None = Query(None),
+    ward_id: int | None = Query(None),
     current_user: auth.User = Depends(auth.require_responses_admin),
 ):
     db: Session = SessionLocal()
     try:
-        row = db.query(SurveyFormConfigRow).filter(SurveyFormConfigRow.id == 1).first()
-        current = _load_form_config(db)
-        if payload.surveyorFields is not None:
-            current["surveyorFields"].update(payload.surveyorFields)
-        if payload.voterFields is not None:
-            current["voterFields"].update(payload.voterFields)
-        if payload.enableVoterSearch is not None:
-            current["enableVoterSearch"] = payload.enableVoterSearch
-        if payload.manualEntryWhenApiEmpty is not None:
-            current["manualEntryWhenApiEmpty"] = payload.manualEntryWhenApiEmpty
-        normalized = form_config.normalize_form_config(current)
-        serialized = form_config.dump_form_config_json(normalized)
-        if row:
-            row.config_json = serialized
-        else:
-            db.add(SurveyFormConfigRow(id=1, config_json=serialized))
-        db.commit()
-        return FormConfigOut(**normalized)
+        normalized = form_config.config_from_update(payload.model_dump(exclude_unset=True))
+        saved = _save_scoped_form_config(
+            db,
+            normalized,
+            assembly_no=assembly_no,
+            ward_id=ward_id,
+        )
+        return FormConfigOut(**saved)
     finally:
         db.close()
 
