@@ -14,6 +14,21 @@ if TYPE_CHECKING:
 
 _DATA_URL_RE = re.compile(r"^data:([^;]+);base64,(.+)$", re.DOTALL | re.IGNORECASE)
 
+
+def _parse_data_url(trimmed: str) -> Tuple[bytes, str] | None:
+    """Parse data URLs including Safari-style `data:audio/mp4;codecs=…;base64,`."""
+    if not trimmed.startswith("data:"):
+        return None
+    comma = trimmed.find(",")
+    if comma == -1:
+        return None
+    meta = trimmed[:comma]
+    payload = trimmed[comma + 1 :].strip()
+    if ";base64" not in meta.lower():
+        return None
+    mime = meta[5:].split(";")[0].strip().lower() or "audio/webm"
+    return base64.b64decode(payload), mime
+
 _CONTENT_TYPE_EXT = {
     "audio/webm": "webm",
     "audio/m4a": "m4a",
@@ -69,6 +84,10 @@ def parse_audio_base64(value: str) -> Tuple[bytes, str]:
     trimmed = value.strip()
     if not trimmed:
         raise ValueError("Empty audio payload")
+
+    parsed = _parse_data_url(trimmed)
+    if parsed:
+        return parsed
 
     match = _DATA_URL_RE.match(trimmed)
     if match:
