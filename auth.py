@@ -25,15 +25,81 @@ ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24 * 30  # 30 days — cleared on manual logo
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="token")
 oauth2_scheme_optional = OAuth2PasswordBearer(tokenUrl="token", auto_error=False)
 
-SUBMIT_BLOCKED_USERNAMES = frozenset({"admin", "admin@iswot.io"})
-RESPONSES_ADMIN_USERNAME = "admin@iswot.io"
+LEGACY_PLATFORM_ADMIN_USERNAME = "admin"
+RESPONSES_ADMIN_USERNAME = os.getenv("PLATFORM_ADMIN_USERNAME", "admin@iswot.io").strip().lower()
+
+_LEGACY_DEFAULT_HASHES = {
+    LEGACY_PLATFORM_ADMIN_USERNAME: "$2b$12$y5THdVd56K2gvIRMlwC5sOK.Am.HGbthUp0L1aPWnzcIP7c6HLT6u",
+    "admin@iswot.io": "$2b$12$MX9SY/SK5YbA70fZXEy40O0HZaq6iYroJ7jakYWKlmSOi8dnifYPu",
+}
+
+
+def _env_truthy(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _legacy_platform_login_enabled() -> bool:
+    return _env_truthy("PLATFORM_ADMIN_ENABLE_LEGACY", False)
+
+
+def _platform_admin_password_hash(username: str) -> str:
+    direct = os.getenv("PLATFORM_ADMIN_PASSWORD_HASH", "").strip()
+    if direct:
+        return direct
+    plain = os.getenv("PLATFORM_ADMIN_PASSWORD", "").strip()
+    if plain:
+        return bcrypt.hashpw(plain.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
+    if _env_truthy("SURVEY_ALLOW_DEFAULT_PLATFORM_ADMIN", False):
+        return _LEGACY_DEFAULT_HASHES.get(username, _LEGACY_DEFAULT_HASHES["admin@iswot.io"])
+    print(
+        "[auth] WARNING: Set PLATFORM_ADMIN_PASSWORD_HASH (recommended) or PLATFORM_ADMIN_PASSWORD "
+        "in the server environment. Platform admin login is disabled until then.",
+        flush=True,
+    )
+    # Stable placeholder — no known password matches until env is configured.
+    return "$2b$12$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy"
+
+
+def _build_fake_users_db() -> dict:
+    primary = RESPONSES_ADMIN_USERNAME
+    users = {
+        primary: {
+            "username": primary,
+            "hashed_password": _platform_admin_password_hash(primary),
+            "disabled": False,
+        },
+    }
+    if _legacy_platform_login_enabled():
+        users[LEGACY_PLATFORM_ADMIN_USERNAME] = {
+            "username": LEGACY_PLATFORM_ADMIN_USERNAME,
+            "hashed_password": _LEGACY_DEFAULT_HASHES[LEGACY_PLATFORM_ADMIN_USERNAME],
+            "disabled": False,
+        }
+    return users
+
+
+fake_users_db = _build_fake_users_db()
+
+
+def platform_admin_usernames() -> frozenset[str]:
+    names = {RESPONSES_ADMIN_USERNAME}
+    if _legacy_platform_login_enabled():
+        names.add(LEGACY_PLATFORM_ADMIN_USERNAME)
+    return frozenset(names)
+
+
+def _submit_blocked_usernames() -> frozenset[str]:
+    return frozenset(platform_admin_usernames())
 
 
 def is_responses_admin(username: str | None) -> bool:
     if not username:
         return False
     normalized = username.strip().lower()
-    if normalized in {RESPONSES_ADMIN_USERNAME, "admin"}:
+    if normalized in platform_admin_usernames():
         return True
     row = get_survey_user_row(username)
     if row and getattr(row, "is_responses_admin", False):
@@ -54,7 +120,7 @@ def is_listable_surveyor_user(
     if not username:
         return False
     normalized = username.strip().lower()
-    if normalized in {"admin", RESPONSES_ADMIN_USERNAME}:
+    if normalized in platform_admin_usernames():
         return False
     if normalized.startswith("admin@iswot"):
         return False
@@ -88,7 +154,7 @@ def is_submit_blocked_username(username: str | None) -> bool:
     if is_responses_admin(username):
         return True
     normalized = username.strip().lower()
-    return normalized in SUBMIT_BLOCKED_USERNAMES or normalized.startswith("admin@iswot")
+    return normalized in _submit_blocked_usernames() or normalized.startswith("admin@iswot")
 
 auth_engine = create_engine(DATABASE_URL, echo=False, future=True)
 AuthSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=auth_engine)
@@ -163,7 +229,7 @@ def is_platform_responses_admin(username: str | None) -> bool:
     if not username:
         return False
     normalized = username.strip().lower()
-    return normalized in {RESPONSES_ADMIN_USERNAME, "admin"}
+    return normalized in platform_admin_usernames()
 
 
 def get_responses_admin_assembly_scope(username: str | None) -> int | None:
@@ -184,7 +250,7 @@ def is_admin_username(username: str | None) -> bool:
     if not username:
         return False
     normalized = username.strip().lower()
-    if normalized in fake_users_db and normalized in {RESPONSES_ADMIN_USERNAME, "admin"}:
+    if normalized in fake_users_db and normalized in platform_admin_usernames():
         return True
     return False
 
@@ -203,22 +269,6 @@ def build_user_profile(username: str, display_name: str | None = None, mobile: s
         assembly_scope_name=None,
         is_platform_admin=is_platform_responses_admin(username),
     )
-
-# Mock User Database
-# admin / admin  |  admin@iswot.io / 8867038709 (field admin)
-fake_users_db = {
-    "admin": {
-        "username": "admin",
-        "hashed_password": "$2b$12$y5THdVd56K2gvIRMlwC5sOK.Am.HGbthUp0L1aPWnzcIP7c6HLT6u",
-        "disabled": False,
-    },
-    "admin@iswot.io": {
-        "username": "admin@iswot.io",
-        "hashed_password": "$2b$12$MX9SY/SK5YbA70fZXEy40O0HZaq6iYroJ7jakYWKlmSOi8dnifYPu",
-        "disabled": False,
-    },
-}
-
 
 def get_survey_user_row(username: str) -> SurveyUser | None:
     db = AuthSessionLocal()
@@ -252,12 +302,13 @@ def get_user_profile(username: str) -> UserProfile | None:
 
 
 def get_user(db, username: str):
-    user = get_user_from_db(username)
+    normalized = username.strip().lower()
+    if normalized in db:
+        user_dict = db[normalized]
+        return UserInDB(**user_dict)
+    user = get_user_from_db(normalized)
     if user:
         return user
-    if username in db:
-        user_dict = db[username]
-        return UserInDB(**user_dict)
     return None
 
 

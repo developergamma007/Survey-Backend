@@ -919,7 +919,7 @@ def list_survey_admins(current_user: auth.User = Depends(auth.require_responses_
     try:
         asm_names = _assembly_name_map(db)
         result: List[SurveyAdminListItem] = []
-        for key in ("admin@iswot.io", "admin"):
+        for key in sorted(auth.platform_admin_usernames()):
             if key in auth.fake_users_db:
                 result.append(
                     SurveyAdminListItem(
@@ -1144,7 +1144,13 @@ def _resolve_audio_link(survey: SurveyResponse) -> str | None:
         return None
 
 
-def _to_survey_list_item(survey: SurveyResponse, has_audio: bool) -> SurveyListRead:
+def _to_survey_list_item(
+    survey: SurveyResponse,
+    has_audio: bool,
+    *,
+    expose_audio: bool = True,
+) -> SurveyListRead:
+    effective_has_audio = has_audio if expose_audio else False
     return SurveyListRead(
         id=survey.id,
         assembly=survey.assembly,
@@ -1172,9 +1178,9 @@ def _to_survey_list_item(survey: SurveyResponse, has_audio: bool) -> SurveyListR
         candidate_priority5=survey.candidate_priority5,
         latitude=survey.latitude,
         longitude=survey.longitude,
-        audio_url=survey.audio_url,
-        has_audio=has_audio,
-        audio_link=_resolve_audio_link(survey) if has_audio else None,
+        audio_url=survey.audio_url if expose_audio else None,
+        has_audio=effective_has_audio,
+        audio_link=_resolve_audio_link(survey) if expose_audio and effective_has_audio else None,
         dynamic_answers=survey.dynamic_answers,
         created_at=survey.created_at,
     )
@@ -1190,7 +1196,11 @@ def read_surveys(current_user: auth.User = Depends(auth.require_responses_admin)
             .order_by(SurveyResponse.created_at.desc())
             .all()
         )
-        items = [_to_survey_list_item(survey, bool(has_audio)) for survey, has_audio in rows]
+        expose_audio = auth.is_platform_responses_admin(current_user.username)
+        items = [
+            _to_survey_list_item(survey, bool(has_audio), expose_audio=expose_audio)
+            for survey, has_audio in rows
+        ]
         if _admin_assembly_scope_no(current_user.username) is not None:
             scoped = _filter_surveys_for_admin(
                 db, [survey for survey, _has in rows], current_user.username
@@ -1209,6 +1219,11 @@ def get_response_audio(
 ):
     db: Session = SessionLocal()
     try:
+        if not auth.is_platform_responses_admin(current_user.username):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Survey audio is limited to the platform admin account.",
+            )
         survey = db.query(SurveyResponse).filter(SurveyResponse.id == survey_id).first()
         if not survey:
             raise HTTPException(status_code=404, detail="Survey not found")
@@ -1243,6 +1258,11 @@ def download_response_audio(
 ):
     db: Session = SessionLocal()
     try:
+        if not auth.is_platform_responses_admin(current_user.username):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Survey audio is limited to the platform admin account.",
+            )
         survey = db.query(SurveyResponse).filter(SurveyResponse.id == survey_id).first()
         if not survey:
             raise HTTPException(status_code=404, detail="Survey not found")

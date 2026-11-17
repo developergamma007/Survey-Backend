@@ -43,11 +43,7 @@ ALTER TABLE survey.survey_users ADD COLUMN IF NOT EXISTS mobile VARCHAR(32);
 
 CREATE INDEX IF NOT EXISTS ix_survey_users_username ON survey.survey_users (username);
 
-INSERT INTO survey.survey_users (username, hashed_password, disabled)
-VALUES
-    ('admin', '$2b$12$y5THdVd56K2gvIRMlwC5sOK.Am.HGbthUp0L1aPWnzcIP7c6HLT6u', FALSE),
-    ('admin@iswot.io', '$2b$12$MX9SY/SK5YbA70fZXEy40O0HZaq6iYroJ7jakYWKlmSOi8dnifYPu', FALSE)
-ON CONFLICT (username) DO NOTHING;
+-- Platform admin login uses PLATFORM_ADMIN_* env vars (see auth.py), not survey_users rows.
 
 ALTER TABLE survey.survey_responses ADD COLUMN IF NOT EXISTS audio_url TEXT;
 """
