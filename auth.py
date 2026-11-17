@@ -32,7 +32,13 @@ RESPONSES_ADMIN_USERNAME = "admin@iswot.io"
 def is_responses_admin(username: str | None) -> bool:
     if not username:
         return False
-    return username.strip().lower() == RESPONSES_ADMIN_USERNAME
+    normalized = username.strip().lower()
+    if normalized in {RESPONSES_ADMIN_USERNAME, "admin"}:
+        return True
+    row = get_survey_user_row(username)
+    if row and getattr(row, "is_responses_admin", False):
+        return bool(row.is_responses_admin)
+    return False
 
 
 def is_listable_surveyor_user(
@@ -41,6 +47,8 @@ def is_listable_surveyor_user(
     mobile: str | None = None,
 ) -> bool:
     """Survey users shown in admin Users tab (excludes admin accounts)."""
+    if is_responses_admin(username):
+        return False
     if is_blocked_surveyor_identity(display_name, mobile, username):
         return False
     if not username:
@@ -77,6 +85,8 @@ def is_blocked_surveyor_identity(
 def is_submit_blocked_username(username: str | None) -> bool:
     if not username:
         return False
+    if is_responses_admin(username):
+        return True
     normalized = username.strip().lower()
     return normalized in SUBMIT_BLOCKED_USERNAMES or normalized.startswith("admin@iswot")
 
@@ -95,6 +105,8 @@ class SurveyUser(AuthBase):
     display_name = Column(String(255), nullable=True)
     mobile = Column(String(32), nullable=True)
     disabled = Column(Boolean, default=False, nullable=False)
+    is_responses_admin = Column(Boolean, default=False, nullable=False)
+    assembly_scope_no = Column(Integer, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
 def verify_password(plain_password: str, hashed_password: str):
@@ -120,6 +132,9 @@ class UserProfile(BaseModel):
     display_name: str
     mobile: str
     is_admin: bool
+    assembly_scope_no: int | None = None
+    assembly_scope_name: str | None = None
+    is_platform_admin: bool = False
 
 
 def resolve_display_name(username: str, display_name: str | None = None) -> str:
@@ -144,16 +159,49 @@ def normalize_name(value: str | None) -> str:
     return " ".join(str(value or "").strip().lower().split())
 
 
+def is_platform_responses_admin(username: str | None) -> bool:
+    if not username:
+        return False
+    normalized = username.strip().lower()
+    return normalized in {RESPONSES_ADMIN_USERNAME, "admin"}
+
+
+def get_responses_admin_assembly_scope(username: str | None) -> int | None:
+    """None = all assemblies (platform admin or scoped admin with no assembly set)."""
+    if is_platform_responses_admin(username):
+        return None
+    if not username:
+        return None
+    row = get_survey_user_row(username)
+    if row and getattr(row, "is_responses_admin", False):
+        return row.assembly_scope_no
+    return None
+
+
 def is_admin_username(username: str | None) -> bool:
-    return is_responses_admin(username)
+    if is_responses_admin(username):
+        return True
+    if not username:
+        return False
+    normalized = username.strip().lower()
+    if normalized in fake_users_db and normalized in {RESPONSES_ADMIN_USERNAME, "admin"}:
+        return True
+    return False
 
 
 def build_user_profile(username: str, display_name: str | None = None, mobile: str | None = None) -> UserProfile:
+    row = get_survey_user_row(username)
+    scope_no = None
+    if row and getattr(row, "is_responses_admin", False):
+        scope_no = row.assembly_scope_no
     return UserProfile(
         username=username,
         display_name=resolve_display_name(username, display_name),
         mobile=resolve_mobile(mobile),
         is_admin=is_admin_username(username),
+        assembly_scope_no=scope_no,
+        assembly_scope_name=None,
+        is_platform_admin=is_platform_responses_admin(username),
     )
 
 # Mock User Database
@@ -248,6 +296,8 @@ def get_or_create_surveyor(display_name: str, mobile: str) -> UserInDB | None:
     try:
         rows = db.query(SurveyUser).filter(SurveyUser.disabled == False).all()
         for row in rows:
+            if getattr(row, "is_responses_admin", False):
+                continue
             if is_responses_admin(row.username) or row.username == "admin":
                 continue
             row_name = normalize_name(row.display_name or "")

@@ -1,3 +1,5 @@
+import bcrypt
+import json
 import os
 import re
 from datetime import datetime, timedelta
@@ -442,6 +444,16 @@ def _ensure_survey_user_profile_columns() -> None:
             conn.execute(
                 text("ALTER TABLE survey.survey_users ADD COLUMN IF NOT EXISTS mobile VARCHAR(32);")
             )
+            conn.execute(
+                text(
+                    "ALTER TABLE survey.survey_users ADD COLUMN IF NOT EXISTS is_responses_admin BOOLEAN DEFAULT FALSE;"
+                )
+            )
+            conn.execute(
+                text(
+                    "ALTER TABLE survey.survey_users ADD COLUMN IF NOT EXISTS assembly_scope_no INTEGER;"
+                )
+            )
     except Exception as e:
         print(f"Warning: Could not ensure survey_users profile columns: {e}")
 
@@ -521,6 +533,42 @@ def _resolve_form_config(
     ward_cfg = _load_ward_form_config(db, ward_id) if ward_id is not None else None
 
     return form_config.resolve_scoped_config(global_cfg, assembly_cfg, ward_cfg)
+
+
+def _resolve_assembly_label(
+    db: Session,
+    assembly: str | None,
+    ward_name: str | None,
+    dynamic_answers: str | None,
+) -> str:
+    """Fill assembly on submit when clients send ward but omit assembly (common on older app builds)."""
+    asm = (assembly or "").strip()
+    if asm:
+        return asm
+
+    if dynamic_answers:
+        try:
+            parsed = json.loads(dynamic_answers)
+            if isinstance(parsed, dict):
+                for key in ("voter_of_constituency", "voterOfConstituency"):
+                    val = parsed.get(key)
+                    if isinstance(val, str) and val.strip():
+                        return val.strip()
+        except json.JSONDecodeError:
+            pass
+
+    ward = (ward_name or "").strip()
+    if ward:
+        ward_row = db.query(Ward).filter(Ward.ward_name_en == ward).first()
+        if ward_row and ward_row.assembly_no is not None:
+            assembly_row = (
+                db.query(Assembly).filter(Assembly.assembly_no == ward_row.assembly_no).first()
+            )
+            if assembly_row and assembly_row.assembly_name_en:
+                return assembly_row.assembly_name_en.strip()
+            return f"Assembly {ward_row.assembly_no}"
+
+    return ""
 
 
 def _form_config_resolved_from(
@@ -694,7 +742,75 @@ def read_current_user_profile(current_user: auth.User = Depends(auth.get_current
     profile = auth.get_user_profile(current_user.username)
     if not profile:
         raise HTTPException(status_code=404, detail="User profile not found")
+    if profile.assembly_scope_no is not None:
+        db = SessionLocal()
+        try:
+            asm = db.query(Assembly).filter(Assembly.assembly_no == profile.assembly_scope_no).first()
+            label = (
+                (asm.assembly_name_en or f"Assembly {profile.assembly_scope_no}").strip()
+                if asm
+                else f"Assembly {profile.assembly_scope_no}"
+            )
+            profile = profile.model_copy(update={"assembly_scope_name": label})
+        finally:
+            db.close()
     return profile
+
+
+def _admin_assembly_scope_no(username: str) -> int | None:
+    return auth.get_responses_admin_assembly_scope(username)
+
+
+def _assert_admin_assembly_scope(username: str, assembly_no: int | None) -> None:
+    scope = _admin_assembly_scope_no(username)
+    if scope is None:
+        return
+    if assembly_no is None or assembly_no != scope:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This action is limited to your assigned assembly.",
+        )
+
+
+def _assert_admin_ward_scope(db: Session, username: str, ward_id: int | None) -> None:
+    scope = _admin_assembly_scope_no(username)
+    if scope is None or ward_id is None:
+        return
+    ward = db.query(Ward).filter(Ward.id == ward_id).first()
+    if not ward or ward.assembly_no != scope:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This ward is outside your assigned assembly.",
+        )
+
+
+def _survey_in_admin_assembly_scope(db: Session, survey: SurveyResponse, scope_no: int) -> bool:
+    asm = db.query(Assembly).filter(Assembly.assembly_no == scope_no).first()
+    if not asm:
+        return False
+    target_name = (asm.assembly_name_en or "").strip().lower()
+    stored = (survey.assembly or "").strip().lower()
+    if stored:
+        if stored == target_name:
+            return True
+        if target_name and target_name in stored:
+            return True
+        if f"({scope_no})" in stored or stored.endswith(f" {scope_no}"):
+            return True
+
+    ward_name = (survey.gba_ward or "").strip()
+    if ward_name:
+        ward = db.query(Ward).filter(Ward.ward_name_en == ward_name).first()
+        if ward and ward.assembly_no == scope_no:
+            return True
+    return False
+
+
+def _filter_surveys_for_admin(db: Session, surveys: list, username: str) -> list:
+    scope = _admin_assembly_scope_no(username)
+    if scope is None:
+        return surveys
+    return [survey for survey in surveys if _survey_in_admin_assembly_scope(db, survey, scope)]
 
 
 class SurveyorLoginIn(BaseModel):
@@ -731,6 +847,31 @@ class SurveyUserListItem(BaseModel):
     disabled: bool
 
 
+class SurveyAdminListItem(BaseModel):
+    id: int
+    username: str
+    display_name: str
+    mobile: str
+    created_at: datetime
+    disabled: bool
+    assembly_no: int | None = None
+    assembly_name: str | None = None
+    is_protected: bool = False
+
+
+class SurveyAdminCreate(BaseModel):
+    username: str
+    display_name: str
+    mobile: str
+    password: str
+    assembly_no: int | None = None
+
+
+class SurveyAdminPatch(BaseModel):
+    disabled: bool | None = None
+    assembly_no: int | None = None
+
+
 class SurveyorEntryCountOut(BaseModel):
     entry_count: int
 
@@ -759,6 +900,207 @@ def list_survey_users(current_user: auth.User = Depends(auth.require_responses_a
                 )
             )
         return result
+    finally:
+        db.close()
+
+
+def _assembly_name_map(db: Session) -> dict[int, str]:
+    rows = db.query(Assembly).filter(Assembly.assembly_name_en.isnot(None)).all()
+    return {
+        row.assembly_no: (row.assembly_name_en or f"Assembly {row.assembly_no}").strip()
+        for row in rows
+        if row.assembly_no is not None
+    }
+
+
+@app.get("/api/survey-admins", response_model=List[SurveyAdminListItem])
+def list_survey_admins(current_user: auth.User = Depends(auth.require_responses_admin)):
+    db = auth.AuthSessionLocal()
+    try:
+        asm_names = _assembly_name_map(db)
+        result: List[SurveyAdminListItem] = []
+        for key in ("admin@iswot.io", "admin"):
+            if key in auth.fake_users_db:
+                result.append(
+                    SurveyAdminListItem(
+                        id=0,
+                        username=key,
+                        display_name="Platform admin",
+                        mobile="",
+                        created_at=datetime.utcnow(),
+                        disabled=False,
+                        assembly_no=None,
+                        assembly_name="All assemblies",
+                        is_protected=True,
+                    )
+                )
+                break
+        rows = (
+            db.query(auth.SurveyUser)
+            .filter(auth.SurveyUser.is_responses_admin.is_(True))
+            .order_by(auth.SurveyUser.created_at.desc())
+            .all()
+        )
+        viewer_scope = _admin_assembly_scope_no(current_user.username)
+        for row in rows:
+            asm_no = row.assembly_scope_no
+            if viewer_scope is not None and asm_no != viewer_scope:
+                continue
+            result.append(
+                SurveyAdminListItem(
+                    id=row.id,
+                    username=row.username,
+                    display_name=auth.resolve_display_name(row.username, row.display_name),
+                    mobile=auth.normalize_mobile(row.mobile or ""),
+                    created_at=row.created_at,
+                    disabled=bool(row.disabled),
+                    assembly_no=asm_no,
+                    assembly_name=(
+                        "All assemblies"
+                        if asm_no is None
+                        else asm_names.get(asm_no, f"Assembly {asm_no}")
+                    ),
+                    is_protected=False,
+                )
+            )
+        if viewer_scope is not None:
+            result = [item for item in result if not item.is_protected]
+        return result
+    finally:
+        db.close()
+
+
+@app.post("/api/survey-admins", response_model=SurveyAdminListItem)
+def create_survey_admin(
+    payload: SurveyAdminCreate,
+    current_user: auth.User = Depends(auth.require_responses_admin),
+):
+    username = payload.username.strip().lower()
+    if not username or "@" not in username:
+        raise HTTPException(status_code=400, detail="Enter a valid login email.")
+    if len(payload.password.strip()) < 6:
+        raise HTTPException(status_code=400, detail="Password must be at least 6 characters.")
+    mobile = auth.normalize_mobile(payload.mobile)
+    if len(mobile) < 10:
+        raise HTTPException(status_code=400, detail="Enter a valid 10-digit mobile number.")
+    display_name = auth.normalize_name(payload.display_name)
+    if not display_name:
+        raise HTTPException(status_code=400, detail="Name is required.")
+    if username in auth.fake_users_db:
+        raise HTTPException(status_code=400, detail="That login is reserved.")
+
+    viewer_scope = _admin_assembly_scope_no(current_user.username)
+    assembly_to_assign = payload.assembly_no
+    if viewer_scope is not None:
+        assembly_to_assign = viewer_scope
+    elif assembly_to_assign is None and not auth.is_platform_responses_admin(current_user.username):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the platform admin can create all-assembly accounts.",
+        )
+    if viewer_scope is not None and payload.assembly_no is not None and payload.assembly_no != viewer_scope:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You can only add admins for your assigned assembly.",
+        )
+
+    db = auth.AuthSessionLocal()
+    try:
+        if db.query(auth.SurveyUser).filter(auth.SurveyUser.username == username).first():
+            raise HTTPException(status_code=400, detail="Login email already exists.")
+        if assembly_to_assign is not None:
+            asm = db.query(Assembly).filter(Assembly.assembly_no == assembly_to_assign).first()
+            if not asm:
+                raise HTTPException(status_code=400, detail="Assembly not found.")
+        hashed = bcrypt.hashpw(
+            payload.password.strip().encode("utf-8"), bcrypt.gensalt()
+        ).decode("utf-8")
+        row = auth.SurveyUser(
+            username=username,
+            hashed_password=hashed,
+            display_name=display_name,
+            mobile=mobile,
+            disabled=False,
+            is_responses_admin=True,
+            assembly_scope_no=assembly_to_assign,
+        )
+        db.add(row)
+        db.commit()
+        db.refresh(row)
+        asm_names = _assembly_name_map(db)
+        asm_no = row.assembly_scope_no
+        return SurveyAdminListItem(
+            id=row.id,
+            username=row.username,
+            display_name=auth.resolve_display_name(row.username, row.display_name),
+            mobile=mobile,
+            created_at=row.created_at,
+            disabled=False,
+            assembly_no=asm_no,
+            assembly_name=(
+                "All assemblies"
+                if asm_no is None
+                else asm_names.get(asm_no, f"Assembly {asm_no}")
+            ),
+            is_protected=False,
+        )
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    finally:
+        db.close()
+
+
+@app.patch("/api/survey-admins/{admin_id}", response_model=SurveyAdminListItem)
+def patch_survey_admin(
+    admin_id: int,
+    payload: SurveyAdminPatch,
+    current_user: auth.User = Depends(auth.require_responses_admin),
+):
+    if admin_id <= 0:
+        raise HTTPException(status_code=400, detail="This admin account cannot be changed here.")
+    db = auth.AuthSessionLocal()
+    try:
+        row = db.query(auth.SurveyUser).filter(auth.SurveyUser.id == admin_id).first()
+        if not row or not row.is_responses_admin:
+            raise HTTPException(status_code=404, detail="Admin not found.")
+        viewer_scope = _admin_assembly_scope_no(current_user.username)
+        if viewer_scope is not None and row.assembly_scope_no != viewer_scope:
+            raise HTTPException(status_code=404, detail="Admin not found.")
+        patch_fields = payload.model_dump(exclude_unset=True)
+        if "disabled" in patch_fields:
+            row.disabled = bool(patch_fields["disabled"])
+        if "assembly_no" in patch_fields:
+            asm_no = patch_fields["assembly_no"]
+            if viewer_scope is not None:
+                asm_no = viewer_scope
+            elif asm_no is not None:
+                asm = db.query(Assembly).filter(Assembly.assembly_no == asm_no).first()
+                if not asm:
+                    raise HTTPException(status_code=400, detail="Assembly not found.")
+            row.assembly_scope_no = asm_no
+        db.commit()
+        db.refresh(row)
+        asm_names = _assembly_name_map(db)
+        asm_no = row.assembly_scope_no
+        return SurveyAdminListItem(
+            id=row.id,
+            username=row.username,
+            display_name=auth.resolve_display_name(row.username, row.display_name),
+            mobile=auth.normalize_mobile(row.mobile or ""),
+            created_at=row.created_at,
+            disabled=bool(row.disabled),
+            assembly_no=asm_no,
+            assembly_name=(
+                "All assemblies"
+                if asm_no is None
+                else asm_names.get(asm_no, f"Assembly {asm_no}")
+            ),
+            is_protected=False,
+        )
     finally:
         db.close()
 
@@ -848,7 +1190,14 @@ def read_surveys(current_user: auth.User = Depends(auth.require_responses_admin)
             .order_by(SurveyResponse.created_at.desc())
             .all()
         )
-        return [_to_survey_list_item(survey, bool(has_audio)) for survey, has_audio in rows]
+        items = [_to_survey_list_item(survey, bool(has_audio)) for survey, has_audio in rows]
+        if _admin_assembly_scope_no(current_user.username) is not None:
+            scoped = _filter_surveys_for_admin(
+                db, [survey for survey, _has in rows], current_user.username
+            )
+            allowed_ids = {survey.id for survey in scoped}
+            items = [item for item in items if item.id in allowed_ids]
+        return items
     finally:
         db.close()
 
@@ -862,6 +1211,9 @@ def get_response_audio(
     try:
         survey = db.query(SurveyResponse).filter(SurveyResponse.id == survey_id).first()
         if not survey:
+            raise HTTPException(status_code=404, detail="Survey not found")
+        scope = _admin_assembly_scope_no(current_user.username)
+        if scope is not None and not _survey_in_admin_assembly_scope(db, survey, scope):
             raise HTTPException(status_code=404, detail="Survey not found")
 
         if survey.audio_url:
@@ -893,6 +1245,9 @@ def download_response_audio(
     try:
         survey = db.query(SurveyResponse).filter(SurveyResponse.id == survey_id).first()
         if not survey:
+            raise HTTPException(status_code=404, detail="Survey not found")
+        scope = _admin_assembly_scope_no(current_user.username)
+        if scope is not None and not _survey_in_admin_assembly_scope(db, survey, scope):
             raise HTTPException(status_code=404, detail="Survey not found")
 
         if survey.audio_url:
@@ -957,6 +1312,13 @@ def update_survey_form_config(
             scope_ward = ward_id
         if scope_asm is None:
             scope_asm = assembly_no
+        _assert_admin_assembly_scope(current_user.username, scope_asm)
+        _assert_admin_ward_scope(db, current_user.username, scope_ward)
+        if _admin_assembly_scope_no(current_user.username) is not None and scope_asm is None and scope_ward is None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Select an assembly or ward in your assigned assembly.",
+            )
         normalized = form_config.config_from_update(raw)
         saved = _save_scoped_form_config(
             db,
@@ -1044,8 +1406,14 @@ async def create_survey(
 
     db: Session = SessionLocal()
     try:
+        resolved_assembly = _resolve_assembly_label(
+            db,
+            payload.assembly,
+            payload.gbaWard,
+            payload.dynamicAnswers,
+        )
         survey = SurveyResponse(
-            assembly=payload.assembly,
+            assembly=resolved_assembly,
             gba_ward=payload.gbaWard,
             polling_station_name=payload.pollingStationName,
             polling_station_number=payload.pollingStationNumber,
