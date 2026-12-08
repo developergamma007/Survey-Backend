@@ -173,7 +173,17 @@ class SurveyUser(AuthBase):
     disabled = Column(Boolean, default=False, nullable=False)
     is_responses_admin = Column(Boolean, default=False, nullable=False)
     assembly_scope_no = Column(Integer, nullable=True)
+    admin_role = Column(String(32), default="assembly_admin", nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class SurveyAdminAssemblyScope(AuthBase):
+    __tablename__ = "survey_admin_assembly_scopes"
+    __table_args__ = {"schema": "survey"}
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, nullable=False, index=True)
+    assembly_no = Column(Integer, nullable=False, index=True)
 
 def verify_password(plain_password: str, hashed_password: str):
     return bcrypt.checkpw(plain_password.encode('utf-8'), hashed_password.encode('utf-8'))
@@ -201,6 +211,10 @@ class UserProfile(BaseModel):
     assembly_scope_no: int | None = None
     assembly_scope_name: str | None = None
     is_platform_admin: bool = False
+    admin_role: str = "surveyor"
+    assembly_scope_nos: list[int] = []
+    is_field_supervisor: bool = False
+    field_record_view_mode: str = "full"
 
 
 def resolve_display_name(username: str, display_name: str | None = None) -> str:
@@ -232,16 +246,94 @@ def is_platform_responses_admin(username: str | None) -> bool:
     return normalized in platform_admin_usernames()
 
 
-def get_responses_admin_assembly_scope(username: str | None) -> int | None:
-    """None = all assemblies (platform admin or scoped admin with no assembly set)."""
+def get_admin_role(username: str | None) -> str:
+    if is_platform_responses_admin(username):
+        return "platform"
+    if not username:
+        return "surveyor"
+    row = get_survey_user_row(username)
+    if row and getattr(row, "is_responses_admin", False):
+        role = (getattr(row, "admin_role", None) or "assembly_admin").strip().lower()
+        if role == "field_supervisor":
+            return "field_supervisor"
+        return "assembly_admin"
+    return "surveyor"
+
+
+def is_field_supervisor(username: str | None) -> bool:
+    return get_admin_role(username) == "field_supervisor"
+
+
+def can_delete_responses(username: str | None) -> bool:
+    role = get_admin_role(username)
+    return role in {"platform", "assembly_admin"}
+
+
+def can_review_responses(username: str | None) -> bool:
+    return can_delete_responses(username)
+
+
+def can_download_csv(username: str | None) -> bool:
+    return is_responses_admin(username) and not is_field_supervisor(username)
+
+
+def field_record_view_mode(username: str | None) -> str:
+    return "supervisor" if is_field_supervisor(username) else "full"
+
+
+def get_admin_assembly_scope_nos(username: str | None) -> list[int] | None:
+    """None = all assemblies; [] = no assemblies assigned."""
     if is_platform_responses_admin(username):
         return None
     if not username:
-        return None
+        return []
     row = get_survey_user_row(username)
-    if row and getattr(row, "is_responses_admin", False):
-        return row.assembly_scope_no
-    return None
+    if not row or not getattr(row, "is_responses_admin", False):
+        return []
+    db = AuthSessionLocal()
+    try:
+        scope_rows = (
+            db.query(SurveyAdminAssemblyScope)
+            .filter(SurveyAdminAssemblyScope.user_id == row.id)
+            .all()
+        )
+        if scope_rows:
+            return sorted({int(r.assembly_no) for r in scope_rows})
+        if row.assembly_scope_no is not None:
+            return [int(row.assembly_scope_no)]
+        return []
+    finally:
+        db.close()
+
+
+def set_admin_assembly_scopes(user_id: int, assembly_nos: list[int]) -> None:
+    db = AuthSessionLocal()
+    try:
+        db.query(SurveyAdminAssemblyScope).filter(SurveyAdminAssemblyScope.user_id == user_id).delete()
+        unique = sorted({int(n) for n in assembly_nos if n is not None})
+        for asm_no in unique:
+            db.add(SurveyAdminAssemblyScope(user_id=user_id, assembly_no=asm_no))
+        row = db.query(SurveyUser).filter(SurveyUser.id == user_id).first()
+        if row:
+            row.assembly_scope_no = unique[0] if len(unique) == 1 else (unique[0] if unique else None)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def get_responses_admin_assembly_scope(username: str | None) -> int | None:
+    """Backward compat: first scope or None when platform / unset."""
+    if is_platform_responses_admin(username):
+        return None
+    scopes = get_admin_assembly_scope_nos(username)
+    if scopes is None:
+        return None
+    if len(scopes) == 1:
+        return scopes[0]
+    return scopes[0] if scopes else None
 
 
 def is_admin_username(username: str | None) -> bool:
@@ -258,8 +350,15 @@ def is_admin_username(username: str | None) -> bool:
 def build_user_profile(username: str, display_name: str | None = None, mobile: str | None = None) -> UserProfile:
     row = get_survey_user_row(username)
     scope_no = None
+    scope_nos: list[int] = []
+    admin_role = get_admin_role(username)
     if row and getattr(row, "is_responses_admin", False):
-        scope_no = row.assembly_scope_no
+        loaded = get_admin_assembly_scope_nos(username)
+        if loaded is not None:
+            scope_nos = loaded
+            scope_no = loaded[0] if len(loaded) == 1 else (loaded[0] if loaded else None)
+        else:
+            scope_no = None
     return UserProfile(
         username=username,
         display_name=resolve_display_name(username, display_name),
@@ -268,6 +367,10 @@ def build_user_profile(username: str, display_name: str | None = None, mobile: s
         assembly_scope_no=scope_no,
         assembly_scope_name=None,
         is_platform_admin=is_platform_responses_admin(username),
+        admin_role=admin_role,
+        assembly_scope_nos=scope_nos if scope_nos else ([] if is_responses_admin(username) and not is_platform_responses_admin(username) else []),
+        is_field_supervisor=is_field_supervisor(username),
+        field_record_view_mode=field_record_view_mode(username),
     )
 
 def get_survey_user_row(username: str) -> SurveyUser | None:
