@@ -97,13 +97,10 @@ def _warm_catalog_column_cache() -> None:
 def _filter_active_catalog_rows(query, model, table_name: str):
     if not _db_has_column(table_name, "is_active"):
         return query
-    return query.filter(
-        or_(
-            model.is_active.is_(None),
-            model.is_active == 1,
-            model.is_active.is_(True),
-        )
-    )
+    if not hasattr(model, "is_active"):
+        return query
+    # Production DB uses BOOLEAN is_active; avoid integer comparisons (is_active = 1).
+    return query.filter(or_(model.is_active.is_(None), model.is_active.is_(True)))
 
 
 def _run_catalog_list_query(table_name: str, build_query, sql_fallback, to_out):
@@ -187,7 +184,7 @@ def _booth_to_out(row: Booth) -> BoothOut:
 def _sql_active_clause(table_name: str) -> str:
     if not _db_has_column(table_name, "is_active"):
         return ""
-    return " AND (is_active IS NULL OR is_active = 1)"
+    return " AND (is_active IS NULL OR is_active IS TRUE)"
 
 
 def _sql_list_assemblies(db: Session) -> list[AssemblyOut]:
@@ -332,7 +329,6 @@ class Assembly(Base):
     assembly_no = Column(Integer, primary_key=True, index=True)
     assembly_name_en = Column(Text, nullable=True)
     assembly_name_local = Column(Text, nullable=True)
-    is_active = Column(Integer, default=1, nullable=True)
 
 
 class Ward(Base):
@@ -343,7 +339,6 @@ class Ward(Base):
     ward_name_en = Column(Text, unique=True, index=True)
     ward_name_local = Column(Text, nullable=True)
     assembly_no = Column(Integer, nullable=True, index=True)
-    is_active = Column(Integer, default=1, nullable=True)
 
     questions = relationship(
         "Question",
@@ -378,7 +373,6 @@ class Booth(Base):
     booth_no = Column(String(100), index=True)
     booth_add_en = Column(Text)
     booth_add_local = Column(Text, nullable=True)
-    is_active = Column(Integer, default=1, nullable=True)
 
     ward = relationship("Ward")
 
@@ -1793,7 +1787,10 @@ def deactivate_assembly(
                 status_code=501,
                 detail="Soft-delete is not available until is_active is migrated on assembly.",
             )
-        row.is_active = 0
+        db.execute(
+            text("UPDATE assembly SET is_active = 0 WHERE assembly_no = :assembly_no"),
+            {"assembly_no": assembly_no},
+        )
         db.commit()
         return {"ok": True, "assembly_no": assembly_no}
     finally:
@@ -1815,7 +1812,10 @@ def deactivate_ward(
                 status_code=501,
                 detail="Soft-delete is not available until is_active is migrated on wards.",
             )
-        row.is_active = 0
+        db.execute(
+            text("UPDATE wards SET is_active = 0 WHERE id = :ward_id"),
+            {"ward_id": ward_id},
+        )
         db.commit()
         return {"ok": True, "ward_id": ward_id}
     finally:
@@ -1872,17 +1872,24 @@ async def import_ward_booths(
             if existing:
                 existing.booth_add_en = item["booth_add_en"]
                 if booths_active_supported:
-                    existing.is_active = 1
+                    db.execute(
+                        text("UPDATE booths SET is_active = 1 WHERE id = :id"),
+                        {"id": existing.id},
+                    )
                 updated += 1
             else:
-                db.add(
-                    Booth(
-                        ward_id=ward_id,
-                        booth_no=booth_no,
-                        booth_add_en=item["booth_add_en"],
-                        **({"is_active": 1} if booths_active_supported else {}),
-                    )
+                booth = Booth(
+                    ward_id=ward_id,
+                    booth_no=booth_no,
+                    booth_add_en=item["booth_add_en"],
                 )
+                db.add(booth)
+                db.flush()
+                if booths_active_supported:
+                    db.execute(
+                        text("UPDATE booths SET is_active = 1 WHERE id = :id"),
+                        {"id": booth.id},
+                    )
                 inserted += 1
         if mode == "replace" and booths_active_supported:
             stale = (
@@ -1892,9 +1899,19 @@ async def import_ward_booths(
                 .all()
             )
             for booth in stale:
-                if booth.booth_no not in seen and getattr(booth, "is_active", 1) not in (0, False):
-                    booth.is_active = 0
-                    deactivated += 1
+                if booth.booth_no in seen:
+                    continue
+                active_row = db.execute(
+                    text("SELECT is_active FROM booths WHERE id = :id"),
+                    {"id": booth.id},
+                ).first()
+                if active_row is not None and active_row[0] in (0, False):
+                    continue
+                db.execute(
+                    text("UPDATE booths SET is_active = 0 WHERE id = :id"),
+                    {"id": booth.id},
+                )
+                deactivated += 1
         db.commit()
         return BoothImportOut(inserted=inserted, updated=updated, deactivated=deactivated, errors=errors)
     finally:
@@ -2406,12 +2423,13 @@ async def create_survey(
                 .filter(Ward.ward_name_en == ward_name)
                 .first()
             )
-            if (
-                ward_row
-                and _db_has_column("wards", "is_active")
-                and getattr(ward_row, "is_active", 1) in (0, False)
-            ):
-                raise HTTPException(status_code=400, detail="This ward is inactive.")
+            if ward_row and _db_has_column("wards", "is_active"):
+                active_row = db.execute(
+                    text("SELECT is_active FROM wards WHERE id = :id"),
+                    {"id": ward_row.id},
+                ).first()
+                if active_row is not None and active_row[0] in (0, False):
+                    raise HTTPException(status_code=400, detail="This ward is inactive.")
         if payload.clientSubmissionId:
             existing = (
                 db.query(SurveyResponse)
@@ -2469,17 +2487,16 @@ async def create_survey(
 @app.get("/api/assemblies", response_model=List[AssemblyOut])
 def get_assemblies():
     """Get all assemblies from database."""
-
-    def build_query(db: Session):
-        query = (
+    db: Session = SessionLocal()
+    try:
+        return (
             db.query(Assembly)
-            .options(_assembly_read_options())
             .filter(Assembly.assembly_name_en.isnot(None))
+            .order_by(Assembly.assembly_name_en)
+            .all()
         )
-        query = _filter_active_catalog_rows(query, Assembly, "assembly")
-        return query.order_by(Assembly.assembly_name_en)
-
-    return _run_catalog_list_query("assembly", build_query, _sql_list_assemblies, _assembly_to_out)
+    finally:
+        db.close()
 
 
 @app.post("/api/assemblies", response_model=AssemblyOut)
@@ -2514,24 +2531,14 @@ def create_assembly(payload: AssemblyCreate):
 @app.get("/api/wards", response_model=List[WardOut])
 def get_wards(assembly_no: int | None = None):
     """Get wards, optionally filtered by assembly_no."""
-
-    def build_query(db: Session):
-        query = (
-            db.query(Ward)
-            .options(_ward_read_options())
-            .filter(Ward.ward_name_en.isnot(None))
-        )
-        query = _filter_active_catalog_rows(query, Ward, "wards")
+    db: Session = SessionLocal()
+    try:
+        query = db.query(Ward).filter(Ward.ward_name_en.isnot(None))
         if assembly_no is not None:
             query = query.filter(Ward.assembly_no == assembly_no)
-        return query.order_by(Ward.ward_name_en)
-
-    return _run_catalog_list_query(
-        "wards",
-        build_query,
-        lambda db: _sql_list_wards(db, assembly_no),
-        _ward_to_out,
-    )
+        return query.order_by(Ward.ward_name_en).all()
+    finally:
+        db.close()
 
 
 @app.post("/api/wards", response_model=WardOut)
@@ -2555,21 +2562,15 @@ def create_ward(payload: WardCreate):
 
 @app.get("/api/booths", response_model=List[BoothOut])
 def get_booths(ward_id: int | None = None):
-    """Get all booths with booth_no, optionally filtered by ward_id"""
-
-    def build_query(db: Session):
-        query = db.query(Booth).options(_booth_read_options())
-        query = _filter_active_catalog_rows(query, Booth, "booths")
+    """Get all booths with booth_no, optionally filtered by ward_id."""
+    db: Session = SessionLocal()
+    try:
+        query = db.query(Booth)
         if ward_id:
             query = query.filter(Booth.ward_id == ward_id)
-        return query
-
-    return _run_catalog_list_query(
-        "booths",
-        build_query,
-        lambda db: _sql_list_booths(db, ward_id),
-        _booth_to_out,
-    )
+        return query.all()
+    finally:
+        db.close()
 
 
 @app.get("/api/booths/{booth_id}", response_model=BoothOut)
