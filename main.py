@@ -1888,14 +1888,57 @@ def _filter_surveys_field_records(
     return rows
 
 
-def _scoped_survey_row_pairs(db: Session, username: str) -> list[tuple[SurveyResponse, bool]]:
-    rows = (
-        db.query(SurveyResponse, _survey_has_audio_expr().label("has_audio"))
-        .options(defer(SurveyResponse.audio_base64))
-        .order_by(SurveyResponse.created_at.desc())
-        .all()
+def _survey_dashboard_load_options():
+    return (
+        load_only(
+            SurveyResponse.id,
+            SurveyResponse.assembly,
+            SurveyResponse.gba_ward,
+            SurveyResponse.polling_station_name,
+            SurveyResponse.polling_station_number,
+            SurveyResponse.surveyor_name,
+            SurveyResponse.surveyor_mobile,
+            SurveyResponse.interviewer_name,
+            SurveyResponse.interviewer_age,
+            SurveyResponse.interviewer_gender,
+            SurveyResponse.interviewer_caste,
+            SurveyResponse.interviewer_community,
+            SurveyResponse.interviewer_mobile,
+            SurveyResponse.interviewer_education,
+            SurveyResponse.interviewer_work,
+            SurveyResponse.q1,
+            SurveyResponse.q2,
+            SurveyResponse.q3,
+            SurveyResponse.q4,
+            SurveyResponse.latitude,
+            SurveyResponse.longitude,
+            SurveyResponse.dynamic_answers,
+            SurveyResponse.review_status,
+            SurveyResponse.created_at,
+        ),
+        defer(SurveyResponse.audio_base64),
     )
-    row_pairs = list(rows)
+
+
+def _scoped_survey_row_pairs(
+    db: Session, username: str, *, slim: bool = False
+) -> list[tuple[SurveyResponse, bool]]:
+    if slim:
+        surveys = (
+            db.query(SurveyResponse)
+            .options(*_survey_dashboard_load_options())
+            .order_by(SurveyResponse.created_at.desc())
+            .all()
+        )
+        row_pairs = [(survey, False) for survey in surveys]
+    else:
+        rows = (
+            db.query(SurveyResponse, _survey_has_audio_expr().label("has_audio"))
+            .options(defer(SurveyResponse.audio_base64))
+            .order_by(SurveyResponse.created_at.desc())
+            .all()
+        )
+        row_pairs = list(rows)
     scopes = auth.get_admin_assembly_scope_nos(username)
     if scopes is not None:
         scoped = _filter_surveys_for_admin(
@@ -1912,6 +1955,7 @@ def read_surveys(
     limit: int = Query(50, ge=0, le=500),
     offset: int = Query(0, ge=0),
     all_records: bool = Query(False, alias="all"),
+    slim: bool = Query(False),
     ward_mode: str = Query("all"),
     ward_selected: str = Query(""),
     review_status: str = Query("all"),
@@ -1920,7 +1964,8 @@ def read_surveys(
 ):
     db: Session = SessionLocal()
     try:
-        row_pairs = _scoped_survey_row_pairs(db, current_user.username)
+        use_slim = slim
+        row_pairs = _scoped_survey_row_pairs(db, current_user.username, slim=use_slim)
         scoped_surveys = [survey for survey, _has in row_pairs]
         scoped_total = len(scoped_surveys)
         unassigned_assembly_count = sum(1 for s in scoped_surveys if not (s.assembly or "").strip())
@@ -1941,7 +1986,7 @@ def read_surveys(
         effective_limit = total if all_records or limit == 0 else limit
         page_pairs = filtered_pairs[offset : offset + effective_limit] if effective_limit else []
 
-        expose_audio = auth.is_platform_responses_admin(current_user.username)
+        expose_audio = auth.is_platform_responses_admin(current_user.username) and not use_slim
         items = [
             _to_survey_list_item(survey, bool(has_audio), expose_audio=expose_audio)
             for survey, has_audio in page_pairs
