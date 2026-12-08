@@ -14,13 +14,12 @@ from fastapi.security import OAuth2PasswordRequestForm
 from pydantic import BaseModel, field_validator
 from sqlalchemy import Column, DateTime, Float, ForeignKey, Integer, String, Text, create_engine, func, or_, text
 from sqlalchemy.ext.declarative import declarative_base
-from sqlalchemy.orm import Session, defer, relationship, sessionmaker
+from sqlalchemy.orm import Session, defer, load_only, relationship, sessionmaker
 
 import auth
 import form_config
 import s3_storage
 from config import DATABASE_URL, MAX_AUDIO_UPLOAD_BYTES
-from booth_import import parse_booth_rows
 from fix_booths import migrate as run_migration
 from pulse_sync_migrations import run_pulse_sync_migrations
 
@@ -39,6 +38,76 @@ engine = create_engine(DATABASE_URL, echo=False, future=True)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 Base = declarative_base()
+
+_DB_COLUMN_EXISTS: dict[tuple[str, str], bool] = {}
+
+
+def _db_has_column(table_name: str, column_name: str) -> bool:
+    """Check public/catalog tables for optional columns (cached)."""
+    key = (table_name, column_name)
+    if key in _DB_COLUMN_EXISTS:
+        return _DB_COLUMN_EXISTS[key]
+    db = SessionLocal()
+    try:
+        row = db.execute(
+            text(
+                """
+                SELECT 1
+                FROM information_schema.columns
+                WHERE table_schema = 'public'
+                  AND table_name = :table_name
+                  AND column_name = :column_name
+                LIMIT 1
+                """
+            ),
+            {"table_name": table_name, "column_name": column_name},
+        ).first()
+        exists = row is not None
+    except Exception:
+        exists = False
+    finally:
+        db.close()
+    _DB_COLUMN_EXISTS[key] = exists
+    return exists
+
+
+def _filter_active_catalog_rows(query, model, table_name: str):
+    if not _db_has_column(table_name, "is_active"):
+        return query
+    return query.filter(
+        or_(
+            model.is_active.is_(None),
+            model.is_active == 1,
+            model.is_active.is_(True),
+        )
+    )
+
+
+def _assembly_read_options():
+    return load_only(
+        Assembly.assembly_no,
+        Assembly.assembly_name_en,
+        Assembly.assembly_name_local,
+    )
+
+
+def _ward_read_options():
+    return load_only(
+        Ward.id,
+        Ward.ward_name_en,
+        Ward.ward_name_local,
+        Ward.assembly_no,
+    )
+
+
+def _booth_read_options():
+    return load_only(
+        Booth.id,
+        Booth.ward_id,
+        Booth.booth_no,
+        Booth.booth_add_en,
+        Booth.booth_add_local,
+    )
 
 
 class SurveyResponse(Base):
@@ -391,6 +460,16 @@ class SurveyListRead(BaseModel):
         from_attributes = True
 
 
+class PaginatedSurveyListOut(BaseModel):
+    items: List[SurveyListRead]
+    total: int
+    limit: int
+    offset: int
+    scoped_total: int
+    unassigned_assembly_count: int = 0
+    unassigned_ward_count: int = 0
+
+
 class AudioPlaybackOut(BaseModel):
     url: str
     source: str
@@ -715,6 +794,8 @@ def on_startup() -> None:
     _ensure_form_config_table()
     _ensure_form_config_scope_table()
     run_pulse_sync_migrations()
+    for table in ("assembly", "wards", "booths"):
+        _db_has_column(table, "is_active")
     if not _db_startup_enabled():
         print("[startup] RUN_DB_MIGRATIONS=false — using existing remote schema (no local migrate/create).")
         return
@@ -821,16 +902,64 @@ def _survey_in_admin_assembly_scope(db: Session, survey: SurveyResponse, scope_n
     return False
 
 
+def _survey_matches_assembly_scopes(
+    survey: SurveyResponse,
+    scope_nos: set[int],
+    assemblies_by_no: dict[int, Assembly],
+    ward_to_assembly_no: dict[str, int],
+) -> bool:
+    for scope_no in scope_nos:
+        asm = assemblies_by_no.get(scope_no)
+        if not asm:
+            continue
+        target_name = (asm.assembly_name_en or "").strip().lower()
+        stored = (survey.assembly or "").strip().lower()
+        if stored:
+            if stored == target_name:
+                return True
+            if target_name and target_name in stored:
+                return True
+            if f"({scope_no})" in stored or stored.endswith(f" {scope_no}"):
+                return True
+        ward_name = (survey.gba_ward or "").strip()
+        if ward_name and ward_to_assembly_no.get(ward_name) == scope_no:
+            return True
+    return False
+
+
 def _filter_surveys_for_admin(db: Session, surveys: list, username: str) -> list:
     scopes = auth.get_admin_assembly_scope_nos(username)
     if scopes is None:
         return surveys
     if not scopes:
         return []
+    scope_set = {int(n) for n in scopes}
+    assemblies_by_no = {
+        row.assembly_no: row
+        for row in (
+            db.query(Assembly)
+            .options(_assembly_read_options())
+            .filter(Assembly.assembly_no.in_(scope_set))
+            .all()
+        )
+    }
+    ward_names = list({(s.gba_ward or "").strip() for s in surveys if (s.gba_ward or "").strip()})
+    ward_to_assembly_no: dict[str, int] = {}
+    if ward_names:
+        for ward in (
+            db.query(Ward)
+            .options(_ward_read_options())
+            .filter(Ward.ward_name_en.in_(ward_names))
+            .all()
+        ):
+            if ward.assembly_no is not None:
+                ward_to_assembly_no[ward.ward_name_en] = int(ward.assembly_no)
     return [
         survey
         for survey in surveys
-        if any(_survey_in_admin_assembly_scope(db, survey, scope_no) for scope_no in scopes)
+        if _survey_matches_assembly_scopes(
+            survey, scope_set, assemblies_by_no, ward_to_assembly_no
+        )
     ]
 
 
@@ -880,6 +1009,20 @@ class SurveyAdminListItem(BaseModel):
     assembly_nos: list[int] = []
     admin_role: str = "assembly_admin"
     is_protected: bool = False
+
+
+class PaginatedSurveyUserListOut(BaseModel):
+    items: List[SurveyUserListItem]
+    total: int
+    limit: int
+    offset: int
+
+
+class PaginatedSurveyAdminListOut(BaseModel):
+    items: List[SurveyAdminListItem]
+    total: int
+    limit: int
+    offset: int
 
 
 class SurveyAdminCreate(BaseModel):
@@ -935,8 +1078,27 @@ class BoothImportOut(BaseModel):
     errors: list[str]
 
 
-@app.get("/api/survey-users", response_model=List[SurveyUserListItem])
-def list_survey_users(current_user: auth.User = Depends(auth.require_responses_admin)):
+def _is_hidden_survey_user_list_row(username: str, display_name: str) -> bool:
+    uname = (username or "").lower()
+    dname = (display_name or "").lower()
+    if dname == "admin@iswot.io":
+        return True
+    if "admin_iswot" in uname:
+        return True
+    if uname.startswith("surveyor_admin"):
+        return True
+    return False
+
+
+@app.get("/api/survey-users", response_model=PaginatedSurveyUserListOut)
+def list_survey_users(
+    current_user: auth.User = Depends(auth.require_responses_admin),
+    limit: int = Query(50, ge=0, le=500),
+    offset: int = Query(0, ge=0),
+    all_records: bool = Query(False, alias="all"),
+    q: str = Query(""),
+    sort: str = Query("newest"),
+):
     db = auth.AuthSessionLocal()
     try:
         rows = (
@@ -948,23 +1110,58 @@ def list_survey_users(current_user: auth.User = Depends(auth.require_responses_a
         for row in rows:
             if not auth.is_listable_surveyor_user(row.username, row.display_name, row.mobile):
                 continue
+            display_name = auth.normalize_name(row.display_name or row.username)
+            if _is_hidden_survey_user_list_row(row.username, display_name):
+                continue
             result.append(
                 SurveyUserListItem(
                     id=row.id,
                     username=row.username,
-                    display_name=auth.normalize_name(row.display_name or row.username),
+                    display_name=display_name,
                     mobile=auth.normalize_mobile(row.mobile or ""),
                     created_at=row.created_at,
                     disabled=bool(row.disabled),
                 )
             )
-        return result
+        query = (q or "").strip().lower()
+        if query:
+            result = [
+                item
+                for item in result
+                if query in (item.display_name or "").lower()
+                or query in (item.username or "").lower()
+                or query in (item.mobile or "")
+            ]
+        sort_key = (sort or "newest").strip().lower()
+        if sort_key == "name-asc":
+            result.sort(key=lambda u: (u.display_name or u.username).lower())
+        elif sort_key == "name-desc":
+            result.sort(key=lambda u: (u.display_name or u.username).lower(), reverse=True)
+        elif sort_key == "oldest":
+            result.sort(key=lambda u: u.created_at)
+        else:
+            result.sort(key=lambda u: u.created_at, reverse=True)
+
+        total = len(result)
+        effective_limit = total if all_records or limit == 0 else limit
+        page = result[offset : offset + effective_limit] if effective_limit else []
+        return PaginatedSurveyUserListOut(
+            items=page,
+            total=total,
+            limit=effective_limit,
+            offset=offset,
+        )
     finally:
         db.close()
 
 
 def _assembly_name_map(db: Session) -> dict[int, str]:
-    rows = db.query(Assembly).filter(Assembly.assembly_name_en.isnot(None)).all()
+    rows = (
+        db.query(Assembly)
+        .options(_assembly_read_options())
+        .filter(Assembly.assembly_name_en.isnot(None))
+        .all()
+    )
     return {
         row.assembly_no: (row.assembly_name_en or f"Assembly {row.assembly_no}").strip()
         for row in rows
@@ -972,65 +1169,119 @@ def _assembly_name_map(db: Session) -> dict[int, str]:
     }
 
 
-@app.get("/api/survey-admins", response_model=List[SurveyAdminListItem])
-def list_survey_admins(current_user: auth.User = Depends(auth.require_responses_admin)):
-    db = auth.AuthSessionLocal()
-    try:
-        asm_names = _assembly_name_map(db)
-        result: List[SurveyAdminListItem] = []
-        for key in sorted(auth.platform_admin_usernames()):
-            if key in auth.fake_users_db:
-                result.append(
-                    SurveyAdminListItem(
-                        id=0,
-                        username=key,
-                        display_name="Platform admin",
-                        mobile="",
-                        created_at=datetime.utcnow(),
-                        disabled=False,
-                        assembly_no=None,
-                        assembly_name="All assemblies",
-                        is_protected=True,
-                    )
-                )
-                break
-        rows = (
-            db.query(auth.SurveyUser)
-            .filter(auth.SurveyUser.is_responses_admin.is_(True))
-            .order_by(auth.SurveyUser.created_at.desc())
-            .all()
-        )
-        viewer_scope = _admin_assembly_scope_no(current_user.username)
-        for row in rows:
-            asm_no = row.assembly_scope_no
-            scope_nos = auth.get_admin_assembly_scope_nos(row.username) or (
-                [asm_no] if asm_no is not None else []
-            )
-            if viewer_scope is not None and asm_no != viewer_scope and viewer_scope not in scope_nos:
-                continue
-            assembly_label = (
-                "All assemblies"
-                if not scope_nos
-                else ", ".join(asm_names.get(n, f"Assembly {n}") for n in scope_nos)
-            )
+def _list_survey_admin_items(db: Session, viewer_username: str) -> List[SurveyAdminListItem]:
+    asm_names = _assembly_name_map(db)
+    result: List[SurveyAdminListItem] = []
+    for key in sorted(auth.platform_admin_usernames()):
+        if key in auth.fake_users_db:
             result.append(
                 SurveyAdminListItem(
-                    id=row.id,
-                    username=row.username,
-                    display_name=auth.resolve_display_name(row.username, row.display_name),
-                    mobile=auth.normalize_mobile(row.mobile or ""),
-                    created_at=row.created_at,
-                    disabled=bool(row.disabled),
-                    assembly_no=asm_no,
-                    assembly_nos=scope_nos,
-                    admin_role=(getattr(row, "admin_role", None) or "assembly_admin"),
-                    assembly_name=assembly_label,
-                    is_protected=False,
+                    id=0,
+                    username=key,
+                    display_name="Platform admin",
+                    mobile="",
+                    created_at=datetime.utcnow(),
+                    disabled=False,
+                    assembly_no=None,
+                    assembly_name="All assemblies",
+                    is_protected=True,
                 )
             )
-        if viewer_scope is not None:
-            result = [item for item in result if not item.is_protected]
-        return result
+            break
+    rows = (
+        db.query(auth.SurveyUser)
+        .filter(auth.SurveyUser.is_responses_admin.is_(True))
+        .order_by(auth.SurveyUser.created_at.desc())
+        .all()
+    )
+    viewer_scope = _admin_assembly_scope_no(viewer_username)
+    for row in rows:
+        asm_no = row.assembly_scope_no
+        scope_nos = auth.get_admin_assembly_scope_nos(row.username) or (
+            [asm_no] if asm_no is not None else []
+        )
+        if viewer_scope is not None and asm_no != viewer_scope and viewer_scope not in scope_nos:
+            continue
+        assembly_label = (
+            "All assemblies"
+            if not scope_nos
+            else ", ".join(asm_names.get(n, f"Assembly {n}") for n in scope_nos)
+        )
+        result.append(
+            SurveyAdminListItem(
+                id=row.id,
+                username=row.username,
+                display_name=auth.resolve_display_name(row.username, row.display_name),
+                mobile=auth.normalize_mobile(row.mobile or ""),
+                created_at=row.created_at,
+                disabled=bool(row.disabled),
+                assembly_no=asm_no,
+                assembly_nos=scope_nos,
+                admin_role=(getattr(row, "admin_role", None) or "assembly_admin"),
+                assembly_name=assembly_label,
+                is_protected=False,
+            )
+        )
+    if viewer_scope is not None:
+        result = [item for item in result if not item.is_protected]
+    return result
+
+
+@app.get("/api/survey-admins", response_model=PaginatedSurveyAdminListOut)
+def list_survey_admins(
+    current_user: auth.User = Depends(auth.require_responses_admin),
+    limit: int = Query(50, ge=0, le=500),
+    offset: int = Query(0, ge=0),
+    all_records: bool = Query(False, alias="all"),
+    q: str = Query(""),
+    context_assembly: str = Query(""),
+    sort: str = Query("latest"),
+):
+    db = auth.AuthSessionLocal()
+    try:
+        result = _list_survey_admin_items(db, current_user.username)
+        query = (q or "").strip().lower()
+        if query:
+            result = [
+                item
+                for item in result
+                if query in (item.display_name or "").lower()
+                or query in (item.username or "").lower()
+                or query in (item.mobile or "")
+            ]
+        ctx = (context_assembly or "").strip()
+        if ctx:
+            try:
+                ctx_no = int(ctx)
+            except ValueError:
+                ctx_no = None
+            if ctx_no is not None:
+                result = [
+                    item
+                    for item in result
+                    if item.is_protected
+                    or item.assembly_no == ctx_no
+                    or ctx_no in (item.assembly_nos or [])
+                ]
+        sort_key = (sort or "latest").strip().lower()
+        if sort_key == "name-asc":
+            result.sort(key=lambda a: (a.display_name or a.username).lower())
+        elif sort_key == "name-desc":
+            result.sort(key=lambda a: (a.display_name or a.username).lower(), reverse=True)
+        elif sort_key == "oldest":
+            result.sort(key=lambda a: a.created_at)
+        else:
+            result.sort(key=lambda a: a.created_at, reverse=True)
+
+        total = len(result)
+        effective_limit = total if all_records or limit == 0 else limit
+        page = result[offset : offset + effective_limit] if effective_limit else []
+        return PaginatedSurveyAdminListOut(
+            items=page,
+            total=total,
+            limit=effective_limit,
+            offset=offset,
+        )
     finally:
         db.close()
 
@@ -1363,6 +1614,11 @@ def deactivate_assembly(
         row = db.query(Assembly).filter(Assembly.assembly_no == assembly_no).first()
         if not row:
             raise HTTPException(status_code=404, detail="Assembly not found")
+        if not _db_has_column("assembly", "is_active"):
+            raise HTTPException(
+                status_code=501,
+                detail="Soft-delete is not available until is_active is migrated on assembly.",
+            )
         row.is_active = 0
         db.commit()
         return {"ok": True, "assembly_no": assembly_no}
@@ -1380,6 +1636,11 @@ def deactivate_ward(
         row = db.query(Ward).filter(Ward.id == ward_id).first()
         if not row:
             raise HTTPException(status_code=404, detail="Ward not found")
+        if not _db_has_column("wards", "is_active"):
+            raise HTTPException(
+                status_code=501,
+                detail="Soft-delete is not available until is_active is migrated on wards.",
+            )
         row.is_active = 0
         db.commit()
         return {"ok": True, "ward_id": ward_id}
@@ -1406,15 +1667,23 @@ async def import_ward_booths(
     mode: str = Query("replace"),
     current_user: auth.User = Depends(auth.require_responses_admin),
 ):
+    from booth_import import parse_booth_rows
+
     raw = await file.read()
     parsed, errors = parse_booth_rows(raw)
     if not parsed and errors:
         raise HTTPException(status_code=400, detail="; ".join(errors))
     db: Session = SessionLocal()
     try:
-        ward = db.query(Ward).filter(Ward.id == ward_id).first()
+        ward = (
+            db.query(Ward)
+            .options(_ward_read_options())
+            .filter(Ward.id == ward_id)
+            .first()
+        )
         if not ward:
             raise HTTPException(status_code=404, detail="Ward not found")
+        booths_active_supported = _db_has_column("booths", "is_active")
         inserted = updated = deactivated = 0
         seen: set[str] = set()
         for item in parsed:
@@ -1422,12 +1691,14 @@ async def import_ward_booths(
             seen.add(booth_no)
             existing = (
                 db.query(Booth)
+                .options(_booth_read_options())
                 .filter(Booth.ward_id == ward_id, Booth.booth_no == booth_no)
                 .first()
             )
             if existing:
                 existing.booth_add_en = item["booth_add_en"]
-                existing.is_active = 1
+                if booths_active_supported:
+                    existing.is_active = 1
                 updated += 1
             else:
                 db.add(
@@ -1435,12 +1706,17 @@ async def import_ward_booths(
                         ward_id=ward_id,
                         booth_no=booth_no,
                         booth_add_en=item["booth_add_en"],
-                        is_active=1,
+                        **({"is_active": 1} if booths_active_supported else {}),
                     )
                 )
                 inserted += 1
-        if mode == "replace":
-            stale = db.query(Booth).filter(Booth.ward_id == ward_id).all()
+        if mode == "replace" and booths_active_supported:
+            stale = (
+                db.query(Booth)
+                .options(_booth_read_options())
+                .filter(Booth.ward_id == ward_id)
+                .all()
+            )
             for booth in stale:
                 if booth.booth_no not in seen and getattr(booth, "is_active", 1) not in (0, False):
                     booth.is_active = 0
@@ -1510,29 +1786,175 @@ def _to_survey_list_item(
     )
 
 
-@app.get("/api/responses", response_model=List[SurveyListRead])
-def read_surveys(current_user: auth.User = Depends(auth.require_responses_admin)):
+FIELD_RECORDS_UNASSIGNED_ASSEMBLY = "__unassigned_assembly__"
+FIELD_RECORDS_UNASSIGNED_WARD = "__unassigned_ward__"
+_SURVEY_STARTED_META = "_surveyStartedAt"
+_SURVEY_ENDED_META = "_surveyEndedAt"
+
+
+def _parse_survey_meta_datetime(value: object) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        ts = float(value)
+        if ts > 1e12:
+            ts /= 1000.0
+        try:
+            return datetime.utcfromtimestamp(ts)
+        except (OSError, OverflowError, ValueError):
+            return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        if text.endswith("Z"):
+            text = f"{text[:-1]}+00:00"
+        return datetime.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def _survey_duration_seconds(survey: SurveyResponse) -> float | None:
+    raw = survey.dynamic_answers
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    start = _parse_survey_meta_datetime(parsed.get(_SURVEY_STARTED_META))
+    end = _parse_survey_meta_datetime(parsed.get(_SURVEY_ENDED_META))
+    if not start or not end:
+        return None
+    delta = (end - start).total_seconds()
+    if not isinstance(delta, (int, float)) or delta < 0:
+        return None
+    return float(delta)
+
+
+def _filter_surveys_field_records(
+    surveys: list,
+    ward_mode: str,
+    ward_selected: str,
+    review_status: str,
+    dur_min: float | None,
+    dur_max: float | None,
+) -> list:
+    mode = (ward_mode or "all").strip().lower()
+    selected = [part.strip() for part in (ward_selected or "").split(",") if part.strip()]
+    review = (review_status or "all").strip().lower()
+
+    rows = surveys
+    if mode == "none":
+        rows = []
+    elif mode == "partial" and selected:
+        selected_set = set(selected)
+
+        def ward_match(survey: SurveyResponse) -> bool:
+            if (
+                FIELD_RECORDS_UNASSIGNED_ASSEMBLY in selected_set
+                and not (survey.assembly or "").strip()
+            ):
+                return True
+            if FIELD_RECORDS_UNASSIGNED_WARD in selected_set and not (survey.gba_ward or "").strip():
+                return True
+            ward = (survey.gba_ward or "").strip()
+            return bool(ward) and ward in selected_set
+
+        rows = [survey for survey in rows if ward_match(survey)]
+
+    if review in {"pending", "approved", "rejected"}:
+        rows = [
+            survey
+            for survey in rows
+            if (getattr(survey, "review_status", None) or "pending").strip().lower() == review
+        ]
+
+    if dur_min is not None or dur_max is not None:
+        filtered: list = []
+        for survey in rows:
+            sec = _survey_duration_seconds(survey)
+            if sec is None:
+                continue
+            if dur_min is not None and sec < dur_min:
+                continue
+            if dur_max is not None and sec > dur_max:
+                continue
+            filtered.append(survey)
+        rows = filtered
+
+    return rows
+
+
+def _scoped_survey_row_pairs(db: Session, username: str) -> list[tuple[SurveyResponse, bool]]:
+    rows = (
+        db.query(SurveyResponse, _survey_has_audio_expr().label("has_audio"))
+        .options(defer(SurveyResponse.audio_base64))
+        .order_by(SurveyResponse.created_at.desc())
+        .all()
+    )
+    row_pairs = list(rows)
+    scopes = auth.get_admin_assembly_scope_nos(username)
+    if scopes is not None:
+        scoped = _filter_surveys_for_admin(
+            db, [survey for survey, _has in row_pairs], username
+        )
+        allowed_ids = {survey.id for survey in scoped}
+        row_pairs = [(s, ha) for s, ha in row_pairs if s.id in allowed_ids]
+    return row_pairs
+
+
+@app.get("/api/responses", response_model=PaginatedSurveyListOut)
+def read_surveys(
+    current_user: auth.User = Depends(auth.require_responses_admin),
+    limit: int = Query(50, ge=0, le=500),
+    offset: int = Query(0, ge=0),
+    all_records: bool = Query(False, alias="all"),
+    ward_mode: str = Query("all"),
+    ward_selected: str = Query(""),
+    review_status: str = Query("all"),
+    dur_min: float | None = Query(None, ge=0),
+    dur_max: float | None = Query(None, ge=0),
+):
     db: Session = SessionLocal()
     try:
-        rows = (
-            db.query(SurveyResponse, _survey_has_audio_expr().label("has_audio"))
-            .options(defer(SurveyResponse.audio_base64))
-            .order_by(SurveyResponse.created_at.desc())
-            .all()
+        row_pairs = _scoped_survey_row_pairs(db, current_user.username)
+        scoped_surveys = [survey for survey, _has in row_pairs]
+        scoped_total = len(scoped_surveys)
+        unassigned_assembly_count = sum(1 for s in scoped_surveys if not (s.assembly or "").strip())
+        unassigned_ward_count = sum(1 for s in scoped_surveys if not (s.gba_ward or "").strip())
+
+        filtered_surveys = _filter_surveys_field_records(
+            scoped_surveys,
+            ward_mode,
+            ward_selected,
+            review_status,
+            dur_min,
+            dur_max,
         )
+        filtered_ids = {s.id for s in filtered_surveys}
+        filtered_pairs = [(s, ha) for s, ha in row_pairs if s.id in filtered_ids]
+        total = len(filtered_pairs)
+
+        effective_limit = total if all_records or limit == 0 else limit
+        page_pairs = filtered_pairs[offset : offset + effective_limit] if effective_limit else []
+
         expose_audio = auth.is_platform_responses_admin(current_user.username)
         items = [
             _to_survey_list_item(survey, bool(has_audio), expose_audio=expose_audio)
-            for survey, has_audio in rows
+            for survey, has_audio in page_pairs
         ]
-        scopes = auth.get_admin_assembly_scope_nos(current_user.username)
-        if scopes is not None:
-            scoped = _filter_surveys_for_admin(
-                db, [survey for survey, _has in rows], current_user.username
-            )
-            allowed_ids = {survey.id for survey in scoped}
-            items = [item for item in items if item.id in allowed_ids]
-        return items
+        return PaginatedSurveyListOut(
+            items=items,
+            total=total,
+            limit=effective_limit,
+            offset=offset,
+            scoped_total=scoped_total,
+            unassigned_assembly_count=unassigned_assembly_count,
+            unassigned_ward_count=unassigned_ward_count,
+        )
     finally:
         db.close()
 
@@ -1753,8 +2175,17 @@ async def create_survey(
     try:
         ward_name = (payload.gbaWard or "").strip()
         if ward_name:
-            ward_row = db.query(Ward).filter(Ward.ward_name_en == ward_name).first()
-            if ward_row and getattr(ward_row, "is_active", 1) in (0, False):
+            ward_row = (
+                db.query(Ward)
+                .options(_ward_read_options())
+                .filter(Ward.ward_name_en == ward_name)
+                .first()
+            )
+            if (
+                ward_row
+                and _db_has_column("wards", "is_active")
+                and getattr(ward_row, "is_active", 1) in (0, False)
+            ):
                 raise HTTPException(status_code=400, detail="This ward is inactive.")
         if payload.clientSubmissionId:
             existing = (
@@ -1815,9 +2246,12 @@ def get_assemblies():
     """Get all assemblies from database."""
     db: Session = SessionLocal()
     try:
-        query = db.query(Assembly).filter(Assembly.assembly_name_en.isnot(None))
-        if hasattr(Assembly, "is_active"):
-            query = query.filter(or_(Assembly.is_active.is_(None), Assembly.is_active == 1, Assembly.is_active.is_(True)))
+        query = (
+            db.query(Assembly)
+            .options(_assembly_read_options())
+            .filter(Assembly.assembly_name_en.isnot(None))
+        )
+        query = _filter_active_catalog_rows(query, Assembly, "assembly")
         return query.order_by(Assembly.assembly_name_en).all()
     finally:
         db.close()
@@ -1857,9 +2291,12 @@ def get_wards(assembly_no: int | None = None):
     """Get wards, optionally filtered by assembly_no."""
     db: Session = SessionLocal()
     try:
-        query = db.query(Ward).filter(Ward.ward_name_en.isnot(None))
-        if hasattr(Ward, "is_active"):
-            query = query.filter(or_(Ward.is_active.is_(None), Ward.is_active == 1, Ward.is_active.is_(True)))
+        query = (
+            db.query(Ward)
+            .options(_ward_read_options())
+            .filter(Ward.ward_name_en.isnot(None))
+        )
+        query = _filter_active_catalog_rows(query, Ward, "wards")
         if assembly_no is not None:
             query = query.filter(Ward.assembly_no == assembly_no)
         return query.order_by(Ward.ward_name_en).all()
@@ -1891,9 +2328,8 @@ def get_booths(ward_id: int | None = None):
     """Get all booths with booth_no, optionally filtered by ward_id"""
     db: Session = SessionLocal()
     try:
-        query = db.query(Booth)
-        if hasattr(Booth, "is_active"):
-            query = query.filter(or_(Booth.is_active.is_(None), Booth.is_active == 1, Booth.is_active.is_(True)))
+        query = db.query(Booth).options(_booth_read_options())
+        query = _filter_active_catalog_rows(query, Booth, "booths")
         if ward_id:
             query = query.filter(Booth.ward_id == ward_id)
         return query.all()

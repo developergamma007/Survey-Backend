@@ -29,3 +29,10 @@ def test_protected_routes_require_auth(client: TestClient):
     for path in ("/api/responses", "/api/my-survey-entry-summary", "/api/survey-admins"):
         res = client.get(path)
         assert res.status_code in (401, 403), f"{path} returned {res.status_code}"
+
+
+def test_catalog_routes_are_public(client: TestClient):
+    for path in ("/api/assemblies", "/api/wards"):
+        res = client.get(path)
+        assert res.status_code == 200, f"{path} returned {res.status_code}: {res.text[:200]}"
+        assert isinstance(res.json(), list)

@@ -36,11 +36,15 @@ def test_me_returns_admin_profile(admin_client: TestClient):
 
 
 def test_responses_list_shape(admin_client: TestClient):
-    res = admin_client.get("/api/responses")
+    res = admin_client.get("/api/responses?limit=5&offset=0")
     assert res.status_code == 200
     data = res.json()
-    assert isinstance(data, list)
-    if data:
-        sample = data[0]
+    assert isinstance(data, dict)
+    assert "items" in data
+    assert "total" in data
+    items = data["items"]
+    assert isinstance(items, list)
+    if items:
+        sample = items[0]
         assert "id" in sample
         assert "review_status" in sample

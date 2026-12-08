@@ -34,8 +34,10 @@ def test_auth():
         response = requests.get(f"{BASE_URL}/api/responses", headers=headers)
         if response.status_code == 200:
             data = response.json()
+            items = data.get("items", data) if isinstance(data, dict) else data
+            count = len(items) if isinstance(items, list) else 0
             print(f"SUCCESS: Protected route accessed.")
-            print(f"Count of responses: {len(data)}")
+            print(f"Count of responses: {count}")
         else:
             print(f"FAILURE: Protected route access denied. Status: {response.status_code}")
             print(response.text)
