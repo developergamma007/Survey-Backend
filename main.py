@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import bcrypt
 import json
 import os
