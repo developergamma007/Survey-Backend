@@ -10,10 +10,12 @@ const uvicornPath =
 /**
  * PM2 config for production (nginx → 127.0.0.1:8000).
  *
- *   cd ~/Survey-Backend && git pull
+ *   cd ~/Survey-Backend && git pull origin main
  *   source venv/bin/activate && pip install -r requirements.txt
- *   pm2 delete survey-backend 2>/dev/null || true
- *   pm2 start ecosystem.config.cjs && pm2 save
+ *   # if /api/wards or /api/assemblies return 500:
+ *   #   psql "$DATABASE_URL" -f scripts/prod_catalog_fix.sql
+ *   pm2 restart survey-backend || (pm2 delete survey-backend 2>/dev/null; pm2 start ecosystem.config.cjs)
+ *   pm2 save
  */
 module.exports = {
   apps: [

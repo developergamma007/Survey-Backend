@@ -292,11 +292,15 @@ def get_admin_assembly_scope_nos(username: str | None) -> list[int] | None:
         return []
     db = AuthSessionLocal()
     try:
-        scope_rows = (
-            db.query(SurveyAdminAssemblyScope)
-            .filter(SurveyAdminAssemblyScope.user_id == row.id)
-            .all()
-        )
+        try:
+            scope_rows = (
+                db.query(SurveyAdminAssemblyScope)
+                .filter(SurveyAdminAssemblyScope.user_id == row.id)
+                .all()
+            )
+        except Exception as exc:
+            print(f"[auth] survey_admin_assembly_scopes lookup failed: {exc}")
+            scope_rows = []
         if scope_rows:
             return sorted({int(r.assembly_no) for r in scope_rows})
         if row.assembly_scope_no is not None:

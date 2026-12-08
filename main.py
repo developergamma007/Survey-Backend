@@ -7,12 +7,14 @@ from typing import List
 
 from fastapi import FastAPI, Depends, File, HTTPException, Query, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.middleware.gzip import GZipMiddleware
 from pathlib import Path
 
 from fastapi.responses import FileResponse, Response
 from fastapi.security import OAuth2PasswordRequestForm
 from pydantic import BaseModel, field_validator
 from sqlalchemy import Column, DateTime, Float, ForeignKey, Integer, String, Text, create_engine, func, or_, text
+from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import Session, defer, load_only, relationship, sessionmaker
 
@@ -71,6 +73,15 @@ def _db_has_column(table_name: str, column_name: str) -> bool:
     return exists
 
 
+def _invalidate_db_column_cache(table_name: str, column_name: str) -> None:
+    _DB_COLUMN_EXISTS.pop((table_name, column_name), None)
+
+
+def _is_missing_is_active_column(exc: BaseException) -> bool:
+    msg = str(getattr(exc, "orig", exc)).lower()
+    return "is_active" in msg and ("does not exist" in msg or "undefined column" in msg)
+
+
 def _filter_active_catalog_rows(query, model, table_name: str):
     if not _db_has_column(table_name, "is_active"):
         return query
@@ -81,6 +92,22 @@ def _filter_active_catalog_rows(query, model, table_name: str):
             model.is_active.is_(True),
         )
     )
+
+
+def _run_catalog_list_query(table_name: str, build_query):
+    """Run a catalog list query; retry once if is_active is missing in DB."""
+    db: Session = SessionLocal()
+    try:
+        try:
+            return build_query(db).all()
+        except ProgrammingError as exc:
+            db.rollback()
+            if not _is_missing_is_active_column(exc):
+                raise
+            _invalidate_db_column_cache(table_name, "is_active")
+            return build_query(db).all()
+    finally:
+        db.close()
 
 
 def _assembly_read_options():
@@ -504,6 +531,7 @@ def init_db() -> None:
 
 app = FastAPI()
 
+app.add_middleware(GZipMiddleware, minimum_size=1000)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -841,7 +869,12 @@ def read_current_user_profile(current_user: auth.User = Depends(auth.get_current
     if profile.assembly_scope_no is not None:
         db = SessionLocal()
         try:
-            asm = db.query(Assembly).filter(Assembly.assembly_no == profile.assembly_scope_no).first()
+            asm = (
+                db.query(Assembly)
+                .options(_assembly_read_options())
+                .filter(Assembly.assembly_no == profile.assembly_scope_no)
+                .first()
+            )
             label = (
                 (asm.assembly_name_en or f"Assembly {profile.assembly_scope_no}").strip()
                 if asm
@@ -1910,8 +1943,14 @@ def _survey_dashboard_load_options():
             SurveyResponse.q2,
             SurveyResponse.q3,
             SurveyResponse.q4,
+            SurveyResponse.candidate_priority1,
+            SurveyResponse.candidate_priority2,
+            SurveyResponse.candidate_priority3,
+            SurveyResponse.candidate_priority4,
+            SurveyResponse.candidate_priority5,
             SurveyResponse.latitude,
             SurveyResponse.longitude,
+            SurveyResponse.audio_url,
             SurveyResponse.dynamic_answers,
             SurveyResponse.review_status,
             SurveyResponse.created_at,
@@ -2289,17 +2328,17 @@ async def create_survey(
 @app.get("/api/assemblies", response_model=List[AssemblyOut])
 def get_assemblies():
     """Get all assemblies from database."""
-    db: Session = SessionLocal()
-    try:
+
+    def build_query(db: Session):
         query = (
             db.query(Assembly)
             .options(_assembly_read_options())
             .filter(Assembly.assembly_name_en.isnot(None))
         )
         query = _filter_active_catalog_rows(query, Assembly, "assembly")
-        return query.order_by(Assembly.assembly_name_en).all()
-    finally:
-        db.close()
+        return query.order_by(Assembly.assembly_name_en)
+
+    return _run_catalog_list_query("assembly", build_query)
 
 
 @app.post("/api/assemblies", response_model=AssemblyOut)
@@ -2334,8 +2373,8 @@ def create_assembly(payload: AssemblyCreate):
 @app.get("/api/wards", response_model=List[WardOut])
 def get_wards(assembly_no: int | None = None):
     """Get wards, optionally filtered by assembly_no."""
-    db: Session = SessionLocal()
-    try:
+
+    def build_query(db: Session):
         query = (
             db.query(Ward)
             .options(_ward_read_options())
@@ -2344,9 +2383,9 @@ def get_wards(assembly_no: int | None = None):
         query = _filter_active_catalog_rows(query, Ward, "wards")
         if assembly_no is not None:
             query = query.filter(Ward.assembly_no == assembly_no)
-        return query.order_by(Ward.ward_name_en).all()
-    finally:
-        db.close()
+        return query.order_by(Ward.ward_name_en)
+
+    return _run_catalog_list_query("wards", build_query)
 
 
 @app.post("/api/wards", response_model=WardOut)
@@ -2371,15 +2410,15 @@ def create_ward(payload: WardCreate):
 @app.get("/api/booths", response_model=List[BoothOut])
 def get_booths(ward_id: int | None = None):
     """Get all booths with booth_no, optionally filtered by ward_id"""
-    db: Session = SessionLocal()
-    try:
+
+    def build_query(db: Session):
         query = db.query(Booth).options(_booth_read_options())
         query = _filter_active_catalog_rows(query, Booth, "booths")
         if ward_id:
             query = query.filter(Booth.ward_id == ward_id)
-        return query.all()
-    finally:
-        db.close()
+        return query
+
+    return _run_catalog_list_query("booths", build_query)
 
 
 @app.get("/api/booths/{booth_id}", response_model=BoothOut)
