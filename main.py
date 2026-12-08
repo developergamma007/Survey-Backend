@@ -82,6 +82,16 @@ def _is_missing_is_active_column(exc: BaseException) -> bool:
     return "is_active" in msg and ("does not exist" in msg or "undefined column" in msg)
 
 
+def _warm_catalog_column_cache() -> None:
+    for table, cols in (
+        ("assembly", ("assembly_name_local", "is_active")),
+        ("wards", ("ward_name_local", "is_active")),
+        ("booths", ("booth_add_local", "is_active")),
+    ):
+        for col in cols:
+            _db_has_column(table, col)
+
+
 def _filter_active_catalog_rows(query, model, table_name: str):
     if not _db_has_column(table_name, "is_active"):
         return query
@@ -94,47 +104,177 @@ def _filter_active_catalog_rows(query, model, table_name: str):
     )
 
 
-def _run_catalog_list_query(table_name: str, build_query):
-    """Run a catalog list query; retry once if is_active is missing in DB."""
+def _run_catalog_list_query(table_name: str, build_query, sql_fallback, to_out):
+    """List catalog rows; fall back to raw SQL if the ORM query fails."""
     db: Session = SessionLocal()
     try:
         try:
-            return build_query(db).all()
+            rows = build_query(db).all()
+            return [to_out(row) for row in rows]
         except ProgrammingError as exc:
             db.rollback()
-            if not _is_missing_is_active_column(exc):
-                raise
-            _invalidate_db_column_cache(table_name, "is_active")
-            return build_query(db).all()
+            if _is_missing_is_active_column(exc):
+                _invalidate_db_column_cache(table_name, "is_active")
+                try:
+                    rows = build_query(db).all()
+                    return [to_out(row) for row in rows]
+                except ProgrammingError as exc2:
+                    db.rollback()
+                    exc = exc2
+            print(f"[catalog] ORM list failed for {table_name}: {exc}")
+            return sql_fallback(db)
+        except Exception as exc:
+            db.rollback()
+            print(f"[catalog] list failed for {table_name}: {exc}")
+            return sql_fallback(db)
     finally:
         db.close()
 
 
 def _assembly_read_options():
-    return load_only(
-        Assembly.assembly_no,
-        Assembly.assembly_name_en,
-        Assembly.assembly_name_local,
-    )
+    cols = [Assembly.assembly_no, Assembly.assembly_name_en]
+    if _db_has_column("assembly", "assembly_name_local"):
+        cols.append(Assembly.assembly_name_local)
+    return load_only(*cols)
 
 
 def _ward_read_options():
-    return load_only(
-        Ward.id,
-        Ward.ward_name_en,
-        Ward.ward_name_local,
-        Ward.assembly_no,
-    )
+    cols = [Ward.id, Ward.ward_name_en, Ward.assembly_no]
+    if _db_has_column("wards", "ward_name_local"):
+        cols.append(Ward.ward_name_local)
+    return load_only(*cols)
 
 
 def _booth_read_options():
-    return load_only(
-        Booth.id,
-        Booth.ward_id,
-        Booth.booth_no,
-        Booth.booth_add_en,
-        Booth.booth_add_local,
+    cols = [Booth.id, Booth.ward_id, Booth.booth_no, Booth.booth_add_en]
+    if _db_has_column("booths", "booth_add_local"):
+        cols.append(Booth.booth_add_local)
+    return load_only(*cols)
+
+
+def _assembly_to_out(row: Assembly) -> AssemblyOut:
+    local = row.assembly_name_local if _db_has_column("assembly", "assembly_name_local") else None
+    return AssemblyOut(
+        assembly_no=row.assembly_no,
+        assembly_name_en=row.assembly_name_en,
+        assembly_name_local=local,
     )
+
+
+def _ward_to_out(row: Ward) -> WardOut:
+    local = row.ward_name_local if _db_has_column("wards", "ward_name_local") else None
+    return WardOut(
+        id=row.id,
+        ward_name_en=row.ward_name_en,
+        ward_name_local=local,
+        assembly_no=row.assembly_no,
+    )
+
+
+def _booth_to_out(row: Booth) -> BoothOut:
+    local = row.booth_add_local if _db_has_column("booths", "booth_add_local") else None
+    return BoothOut(
+        id=row.id,
+        ward_id=row.ward_id,
+        booth_no=row.booth_no,
+        booth_add_en=row.booth_add_en,
+        booth_add_local=local,
+    )
+
+
+def _sql_active_clause(table_name: str) -> str:
+    if not _db_has_column(table_name, "is_active"):
+        return ""
+    return " AND (is_active IS NULL OR is_active = 1)"
+
+
+def _sql_list_assemblies(db: Session) -> list[AssemblyOut]:
+    local_sel = ", assembly_name_local" if _db_has_column("assembly", "assembly_name_local") else ""
+    rows = db.execute(
+        text(
+            f"""
+            SELECT assembly_no, assembly_name_en{local_sel}
+            FROM assembly
+            WHERE assembly_name_en IS NOT NULL{_sql_active_clause("assembly")}
+            ORDER BY assembly_name_en
+            """
+        )
+    ).mappings()
+    out: list[AssemblyOut] = []
+    for row in rows:
+        out.append(
+            AssemblyOut(
+                assembly_no=int(row["assembly_no"]),
+                assembly_name_en=row["assembly_name_en"],
+                assembly_name_local=row.get("assembly_name_local") if local_sel else None,
+            )
+        )
+    return out
+
+
+def _sql_list_wards(db: Session, assembly_no: int | None = None) -> list[WardOut]:
+    local_sel = ", ward_name_local" if _db_has_column("wards", "ward_name_local") else ""
+    extra = ""
+    params: dict = {}
+    if assembly_no is not None:
+        extra = " AND assembly_no = :assembly_no"
+        params["assembly_no"] = assembly_no
+    rows = db.execute(
+        text(
+            f"""
+            SELECT id, ward_name_en, assembly_no{local_sel}
+            FROM wards
+            WHERE ward_name_en IS NOT NULL{_sql_active_clause("wards")}{extra}
+            ORDER BY ward_name_en
+            """
+        ),
+        params,
+    ).mappings()
+    out: list[WardOut] = []
+    for row in rows:
+        asm = row["assembly_no"]
+        out.append(
+            WardOut(
+                id=int(row["id"]),
+                ward_name_en=row["ward_name_en"],
+                ward_name_local=row.get("ward_name_local") if local_sel else None,
+                assembly_no=int(asm) if asm is not None else None,
+            )
+        )
+    return out
+
+
+def _sql_list_booths(db: Session, ward_id: int | None = None) -> list[BoothOut]:
+    local_sel = ", booth_add_local" if _db_has_column("booths", "booth_add_local") else ""
+    extra = ""
+    params: dict = {}
+    if ward_id:
+        extra = " AND ward_id = :ward_id"
+        params["ward_id"] = ward_id
+    rows = db.execute(
+        text(
+            f"""
+            SELECT id, ward_id, booth_no, booth_add_en{local_sel}
+            FROM booths
+            WHERE booth_no IS NOT NULL{_sql_active_clause("booths")}{extra}
+            """
+        ),
+        params,
+    ).mappings()
+    out: list[BoothOut] = []
+    for row in rows:
+        if row["ward_id"] is None:
+            continue
+        out.append(
+            BoothOut(
+                id=int(row["id"]),
+                ward_id=int(row["ward_id"]),
+                booth_no=row["booth_no"] or "",
+                booth_add_en=row["booth_add_en"] or "",
+                booth_add_local=row.get("booth_add_local") if local_sel else None,
+            )
+        )
+    return out
 
 
 class SurveyResponse(Base):
@@ -822,8 +962,7 @@ def on_startup() -> None:
     _ensure_form_config_table()
     _ensure_form_config_scope_table()
     run_pulse_sync_migrations()
-    for table in ("assembly", "wards", "booths"):
-        _db_has_column(table, "is_active")
+    _warm_catalog_column_cache()
     if not _db_startup_enabled():
         print("[startup] RUN_DB_MIGRATIONS=false — using existing remote schema (no local migrate/create).")
         return
@@ -2338,7 +2477,7 @@ def get_assemblies():
         query = _filter_active_catalog_rows(query, Assembly, "assembly")
         return query.order_by(Assembly.assembly_name_en)
 
-    return _run_catalog_list_query("assembly", build_query)
+    return _run_catalog_list_query("assembly", build_query, _sql_list_assemblies, _assembly_to_out)
 
 
 @app.post("/api/assemblies", response_model=AssemblyOut)
@@ -2385,7 +2524,12 @@ def get_wards(assembly_no: int | None = None):
             query = query.filter(Ward.assembly_no == assembly_no)
         return query.order_by(Ward.ward_name_en)
 
-    return _run_catalog_list_query("wards", build_query)
+    return _run_catalog_list_query(
+        "wards",
+        build_query,
+        lambda db: _sql_list_wards(db, assembly_no),
+        _ward_to_out,
+    )
 
 
 @app.post("/api/wards", response_model=WardOut)
@@ -2418,7 +2562,12 @@ def get_booths(ward_id: int | None = None):
             query = query.filter(Booth.ward_id == ward_id)
         return query
 
-    return _run_catalog_list_query("booths", build_query)
+    return _run_catalog_list_query(
+        "booths",
+        build_query,
+        lambda db: _sql_list_booths(db, ward_id),
+        _booth_to_out,
+    )
 
 
 @app.get("/api/booths/{booth_id}", response_model=BoothOut)

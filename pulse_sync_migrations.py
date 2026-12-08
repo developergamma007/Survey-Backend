@@ -52,10 +52,16 @@ def run_pulse_sync_migrations() -> None:
         "ALTER TABLE public.assembly ADD COLUMN IF NOT EXISTS is_active INTEGER DEFAULT 1;",
         "ALTER TABLE public.wards ADD COLUMN IF NOT EXISTS is_active INTEGER DEFAULT 1;",
         "ALTER TABLE public.booths ADD COLUMN IF NOT EXISTS is_active INTEGER DEFAULT 1;",
+        "ALTER TABLE public.assembly ADD COLUMN IF NOT EXISTS assembly_name_local TEXT;",
+        "ALTER TABLE public.wards ADD COLUMN IF NOT EXISTS ward_name_local TEXT;",
+        "ALTER TABLE public.booths ADD COLUMN IF NOT EXISTS booth_add_local TEXT;",
         # Legacy deployments without public schema qualification
         "ALTER TABLE assembly ADD COLUMN IF NOT EXISTS is_active INTEGER DEFAULT 1;",
         "ALTER TABLE wards ADD COLUMN IF NOT EXISTS is_active INTEGER DEFAULT 1;",
         "ALTER TABLE booths ADD COLUMN IF NOT EXISTS is_active INTEGER DEFAULT 1;",
+        "ALTER TABLE assembly ADD COLUMN IF NOT EXISTS assembly_name_local TEXT;",
+        "ALTER TABLE wards ADD COLUMN IF NOT EXISTS ward_name_local TEXT;",
+        "ALTER TABLE booths ADD COLUMN IF NOT EXISTS booth_add_local TEXT;",
     ]
     _run_statements(engine, response_patches, "survey_responses")
     _run_statements(engine, auth_patches, "auth")
