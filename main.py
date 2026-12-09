@@ -184,8 +184,8 @@ def _booth_to_out(row: Booth) -> BoothOut:
 def _sql_active_clause(table_name: str) -> str:
     if not _db_has_column(table_name, "is_active"):
         return ""
-    # Supports boolean (TRUE) and integer (1) is_active columns.
-    return " AND (is_active IS NULL OR is_active = TRUE OR is_active = 1)"
+    # Postgres-safe for BOOLEAN or INTEGER is_active (avoid `integer = TRUE` operator error).
+    return " AND (is_active IS NULL OR COALESCE(is_active::int, 1) = 1)"
 
 
 def _sql_set_catalog_inactive(table_name: str, pk_column: str, param_name: str) -> str:
@@ -3008,7 +3008,14 @@ def get_assemblies(include_inactive: bool = Query(False)):
     """Get assemblies (active only by default)."""
     db: Session = SessionLocal()
     try:
-        return _sql_list_assemblies(db, include_inactive=include_inactive)
+        try:
+            return _sql_list_assemblies(db, include_inactive=include_inactive)
+        except ProgrammingError as exc:
+            db.rollback()
+            if _is_missing_is_active_column(exc):
+                _invalidate_db_column_cache("assembly", "is_active")
+                return _sql_list_assemblies(db, include_inactive=include_inactive)
+            raise
     finally:
         db.close()
 
@@ -3050,7 +3057,14 @@ def get_wards(
     """Get wards, optionally filtered by assembly_no (active only by default)."""
     db: Session = SessionLocal()
     try:
-        return _sql_list_wards(db, assembly_no, include_inactive=include_inactive)
+        try:
+            return _sql_list_wards(db, assembly_no, include_inactive=include_inactive)
+        except ProgrammingError as exc:
+            db.rollback()
+            if _is_missing_is_active_column(exc):
+                _invalidate_db_column_cache("wards", "is_active")
+                return _sql_list_wards(db, assembly_no, include_inactive=include_inactive)
+            raise
     finally:
         db.close()
 
