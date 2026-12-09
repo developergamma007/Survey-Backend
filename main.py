@@ -184,35 +184,54 @@ def _booth_to_out(row: Booth) -> BoothOut:
 def _sql_active_clause(table_name: str) -> str:
     if not _db_has_column(table_name, "is_active"):
         return ""
-    return " AND (is_active IS NULL OR is_active IS TRUE)"
+    # Supports boolean (TRUE) and integer (1) is_active columns.
+    return " AND (is_active IS NULL OR is_active = TRUE OR is_active = 1)"
 
 
-def _sql_list_assemblies(db: Session) -> list[AssemblyOut]:
+def _sql_set_catalog_inactive(table_name: str, pk_column: str, param_name: str) -> str:
+    return f"UPDATE {table_name} SET is_active = 0 WHERE {pk_column} = :{param_name}"
+
+
+def _sql_list_assemblies(db: Session, *, include_inactive: bool = False) -> list[AssemblyOut]:
     local_sel = ", assembly_name_local" if _db_has_column("assembly", "assembly_name_local") else ""
+    active_sel = ", is_active" if _db_has_column("assembly", "is_active") else ""
+    active_clause = "" if include_inactive else _sql_active_clause("assembly")
     rows = db.execute(
         text(
             f"""
-            SELECT assembly_no, assembly_name_en{local_sel}
+            SELECT assembly_no, assembly_name_en{local_sel}{active_sel}
             FROM assembly
-            WHERE assembly_name_en IS NOT NULL{_sql_active_clause("assembly")}
+            WHERE assembly_name_en IS NOT NULL{active_clause}
             ORDER BY assembly_name_en
             """
         )
     ).mappings()
     out: list[AssemblyOut] = []
     for row in rows:
+        is_active = None
+        if active_sel:
+            raw = row.get("is_active")
+            is_active = raw in (None, True, 1, "1", "t", "true")
         out.append(
             AssemblyOut(
                 assembly_no=int(row["assembly_no"]),
                 assembly_name_en=row["assembly_name_en"],
                 assembly_name_local=row.get("assembly_name_local") if local_sel else None,
+                is_active=is_active,
             )
         )
     return out
 
 
-def _sql_list_wards(db: Session, assembly_no: int | None = None) -> list[WardOut]:
+def _sql_list_wards(
+    db: Session,
+    assembly_no: int | None = None,
+    *,
+    include_inactive: bool = False,
+) -> list[WardOut]:
     local_sel = ", ward_name_local" if _db_has_column("wards", "ward_name_local") else ""
+    active_sel = ", is_active" if _db_has_column("wards", "is_active") else ""
+    active_clause = "" if include_inactive else _sql_active_clause("wards")
     extra = ""
     params: dict = {}
     if assembly_no is not None:
@@ -221,9 +240,9 @@ def _sql_list_wards(db: Session, assembly_no: int | None = None) -> list[WardOut
     rows = db.execute(
         text(
             f"""
-            SELECT id, ward_name_en, assembly_no{local_sel}
+            SELECT id, ward_name_en, assembly_no{local_sel}{active_sel}
             FROM wards
-            WHERE ward_name_en IS NOT NULL{_sql_active_clause("wards")}{extra}
+            WHERE ward_name_en IS NOT NULL{active_clause}{extra}
             ORDER BY ward_name_en
             """
         ),
@@ -232,15 +251,92 @@ def _sql_list_wards(db: Session, assembly_no: int | None = None) -> list[WardOut
     out: list[WardOut] = []
     for row in rows:
         asm = row["assembly_no"]
+        is_active = None
+        if active_sel:
+            raw = row.get("is_active")
+            is_active = raw in (None, True, 1, "1", "t", "true")
         out.append(
             WardOut(
                 id=int(row["id"]),
                 ward_name_en=row["ward_name_en"],
                 ward_name_local=row.get("ward_name_local") if local_sel else None,
                 assembly_no=int(asm) if asm is not None else None,
+                is_active=is_active,
             )
         )
     return out
+
+
+def _count_responses_for_ward_name(db: Session, ward_name: str) -> int:
+    clean = (ward_name or "").strip()
+    if not clean:
+        return 0
+    return (
+        db.query(SurveyResponse)
+        .filter(func.trim(SurveyResponse.gba_ward) == clean)
+        .count()
+    )
+
+
+def _orphan_responses_for_ward_name(db: Session, ward_name: str) -> int:
+    clean = (ward_name or "").strip()
+    if not clean:
+        return 0
+    q = db.query(SurveyResponse).filter(func.trim(SurveyResponse.gba_ward) == clean)
+    count = q.count()
+    if count:
+        q.update(
+            {SurveyResponse.gba_ward: None, SurveyResponse.assembly: None},
+            synchronize_session=False,
+        )
+    return count
+
+
+def _count_responses_for_assembly(db: Session, assembly_no: int) -> int:
+    row = db.query(Assembly).filter(Assembly.assembly_no == assembly_no).first()
+    if not row:
+        return 0
+    asm_name = (row.assembly_name_en or "").strip()
+    ward_names = [
+        (w.ward_name_en or "").strip()
+        for w in db.query(Ward).filter(Ward.assembly_no == assembly_no).all()
+        if (w.ward_name_en or "").strip()
+    ]
+    filters = []
+    if asm_name:
+        filters.append(func.trim(SurveyResponse.assembly) == asm_name)
+    if ward_names:
+        filters.append(SurveyResponse.gba_ward.in_(ward_names))
+    if not filters:
+        return 0
+    return db.query(SurveyResponse).filter(or_(*filters)).count()
+
+
+def _orphan_responses_for_assembly(db: Session, assembly_no: int) -> int:
+    row = db.query(Assembly).filter(Assembly.assembly_no == assembly_no).first()
+    if not row:
+        return 0
+    asm_name = (row.assembly_name_en or "").strip()
+    ward_names = [
+        (w.ward_name_en or "").strip()
+        for w in db.query(Ward).filter(Ward.assembly_no == assembly_no).all()
+        if (w.ward_name_en or "").strip()
+    ]
+    filters = []
+    if asm_name:
+        filters.append(func.trim(SurveyResponse.assembly) == asm_name)
+    if ward_names:
+        filters.append(SurveyResponse.gba_ward.in_(ward_names))
+    if not filters:
+        return 0
+    q = db.query(SurveyResponse).filter(or_(*filters))
+    count = q.count()
+    if count:
+        q.update(
+            {SurveyResponse.gba_ward: None, SurveyResponse.assembly: None},
+            synchronize_session=False,
+        )
+    return count
 
 
 def _sql_list_booths(db: Session, ward_id: int | None = None) -> list[BoothOut]:
@@ -493,6 +589,7 @@ class AssemblyOut(BaseModel):
     assembly_no: int
     assembly_name_en: str | None = None
     assembly_name_local: str | None = None
+    is_active: bool | None = None
 
     class Config:
         from_attributes = True
@@ -503,9 +600,15 @@ class WardOut(BaseModel):
     ward_name_en: str | None = None
     ward_name_local: str | None = None
     assembly_no: int | None = None
+    is_active: bool | None = None
 
     class Config:
         from_attributes = True
+
+
+class DeactivatePreviewOut(BaseModel):
+    response_count: int
+    label: str
 
 
 class VoterSearch(BaseModel):
@@ -631,6 +734,38 @@ class PaginatedSurveyListOut(BaseModel):
     scoped_total: int
     unassigned_assembly_count: int = 0
     unassigned_ward_count: int = 0
+
+
+class ColumnValuesOut(BaseModel):
+    items: List[str]
+    total: int
+    limit: int
+    offset: int
+
+
+class VolunteerAnalysisRowOut(BaseModel):
+    id: str
+    name: str
+    mobile: str = ""
+    assembly: str = ""
+    ward: str = ""
+    boothLabel: str = ""
+    surveyorList: str = ""
+    responses: int = 0
+    surveyors: int = 0
+    gpsTagged: int = 0
+    male: int = 0
+    female: int = 0
+    other: int = 0
+    latest: str | None = None
+    latestDisplay: str = ""
+
+
+class PaginatedVolunteerAnalysisOut(BaseModel):
+    items: List[VolunteerAnalysisRowOut]
+    total: int
+    limit: int
+    offset: int
 
 
 class AudioPlaybackOut(BaseModel):
@@ -1208,6 +1343,14 @@ class SurveyAdminPatch(BaseModel):
     assembly_no: int | None = None
     assembly_nos: list[int] | None = None
     admin_role: str | None = None
+    display_name: str | None = None
+    mobile: str | None = None
+    username: str | None = None
+    password: str | None = None
+
+
+class SurveyUserPatch(BaseModel):
+    disabled: bool | None = None
 
 
 class SurveyorEntryCountOut(BaseModel):
@@ -1546,6 +1689,21 @@ def create_survey_admin(
         db.close()
 
 
+def _viewer_may_manage_admin(viewer_username: str, target: auth.SurveyUser) -> bool:
+    viewer_scopes = auth.get_admin_assembly_scope_nos(viewer_username)
+    if viewer_scopes is None:
+        return True
+    target_scopes = auth.get_admin_assembly_scope_nos(target.username) or (
+        [int(target.assembly_scope_no)]
+        if target.assembly_scope_no is not None
+        else []
+    )
+    if not target_scopes:
+        return False
+    viewer_set = {int(n) for n in viewer_scopes}
+    return any(int(n) in viewer_set for n in target_scopes)
+
+
 @app.patch("/api/survey-admins/{admin_id}", response_model=SurveyAdminListItem)
 def patch_survey_admin(
     admin_id: int,
@@ -1559,25 +1717,104 @@ def patch_survey_admin(
         row = db.query(auth.SurveyUser).filter(auth.SurveyUser.id == admin_id).first()
         if not row or not row.is_responses_admin:
             raise HTTPException(status_code=404, detail="Admin not found.")
-        viewer_scope = _admin_assembly_scope_no(current_user.username)
-        if viewer_scope is not None and row.assembly_scope_no != viewer_scope:
+        if not _viewer_may_manage_admin(current_user.username, row):
             raise HTTPException(status_code=404, detail="Admin not found.")
         patch_fields = payload.model_dump(exclude_unset=True)
+        viewer_scopes = auth.get_admin_assembly_scope_nos(current_user.username)
+
+        if "display_name" in patch_fields:
+            display_name = auth.normalize_name(patch_fields["display_name"] or "")
+            if not display_name:
+                raise HTTPException(status_code=400, detail="Name is required.")
+            row.display_name = display_name
+
+        if "mobile" in patch_fields:
+            mobile = auth.normalize_mobile(patch_fields["mobile"] or "")
+            if len(mobile) < 10:
+                raise HTTPException(status_code=400, detail="Enter a valid 10-digit mobile number.")
+            row.mobile = mobile
+
+        if "username" in patch_fields:
+            username = str(patch_fields["username"] or "").strip().lower()
+            if not username or "@" not in username:
+                raise HTTPException(status_code=400, detail="Enter a valid login email.")
+            if username in auth.fake_users_db:
+                raise HTTPException(status_code=400, detail="That login is reserved.")
+            existing = (
+                db.query(auth.SurveyUser)
+                .filter(auth.SurveyUser.username == username, auth.SurveyUser.id != row.id)
+                .first()
+            )
+            if existing:
+                raise HTTPException(status_code=400, detail="Login email already exists.")
+            row.username = username
+
+        if "password" in patch_fields:
+            pwd = str(patch_fields["password"] or "").strip()
+            if pwd:
+                if len(pwd) < 6:
+                    raise HTTPException(status_code=400, detail="Password must be at least 6 characters.")
+                row.hashed_password = bcrypt.hashpw(
+                    pwd.encode("utf-8"), bcrypt.gensalt()
+                ).decode("utf-8")
+
+        if "admin_role" in patch_fields:
+            role = str(patch_fields["admin_role"] or "assembly_admin").strip().lower()
+            if role not in {"assembly_admin", "field_supervisor"}:
+                raise HTTPException(status_code=400, detail="Invalid admin_role")
+            row.admin_role = role
+
         if "disabled" in patch_fields:
             row.disabled = bool(patch_fields["disabled"])
-        if "assembly_no" in patch_fields:
+
+        assembly_list: list[int] | None = None
+        if "assembly_nos" in patch_fields:
+            assembly_list = sorted({int(n) for n in (patch_fields["assembly_nos"] or [])})
+        elif "assembly_no" in patch_fields:
             asm_no = patch_fields["assembly_no"]
-            if viewer_scope is not None:
-                asm_no = viewer_scope
-            elif asm_no is not None:
+            assembly_list = [int(asm_no)] if asm_no is not None else []
+
+        if assembly_list is not None:
+            if viewer_scopes is not None:
+                assembly_list = [n for n in assembly_list if n in viewer_scopes]
+                if not assembly_list and viewer_scopes:
+                    assembly_list = list(viewer_scopes)
+            elif not assembly_list and not auth.is_platform_responses_admin(current_user.username):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Select at least one assembly.",
+                )
+            for asm_no in assembly_list:
                 asm = db.query(Assembly).filter(Assembly.assembly_no == asm_no).first()
                 if not asm:
-                    raise HTTPException(status_code=400, detail="Assembly not found.")
-            row.assembly_scope_no = asm_no
+                    raise HTTPException(status_code=400, detail=f"Assembly {asm_no} not found.")
+            row.assembly_scope_no = (
+                assembly_list[0]
+                if len(assembly_list) == 1
+                else (assembly_list[0] if assembly_list else None)
+            )
+            if assembly_list:
+                db.flush()
+                auth.set_admin_assembly_scopes(row.id, assembly_list)
+            else:
+                auth.set_admin_assembly_scopes(row.id, [])
+
+        if not patch_fields:
+            raise HTTPException(status_code=400, detail="No changes provided.")
+
         db.commit()
         db.refresh(row)
         asm_names = _assembly_name_map(db)
+        scope_nos = auth.get_admin_assembly_scope_nos(row.username) or (
+            [int(row.assembly_scope_no)] if row.assembly_scope_no is not None else []
+        )
         asm_no = row.assembly_scope_no
+        role = (getattr(row, "admin_role", None) or "assembly_admin").strip().lower()
+        assembly_label = (
+            "All assemblies"
+            if not scope_nos
+            else ", ".join(asm_names.get(n, f"Assembly {n}") for n in scope_nos)
+        )
         return SurveyAdminListItem(
             id=row.id,
             username=row.username,
@@ -1586,13 +1823,17 @@ def patch_survey_admin(
             created_at=row.created_at,
             disabled=bool(row.disabled),
             assembly_no=asm_no,
-            assembly_name=(
-                "All assemblies"
-                if asm_no is None
-                else asm_names.get(asm_no, f"Assembly {asm_no}")
-            ),
+            assembly_nos=scope_nos,
+            admin_role=role,
+            assembly_name=assembly_label,
             is_protected=False,
         )
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     finally:
         db.close()
 
@@ -1755,8 +1996,30 @@ def patch_responses_review_bulk(
         db.close()
 
 
+@app.patch("/api/survey-users/{user_id}")
+def patch_survey_user(
+    user_id: int,
+    payload: SurveyUserPatch,
+    current_user: auth.User = Depends(auth.require_responses_admin),
+):
+    db = auth.AuthSessionLocal()
+    try:
+        row = db.query(auth.SurveyUser).filter(auth.SurveyUser.id == user_id).first()
+        if not row or getattr(row, "is_responses_admin", False):
+            raise HTTPException(status_code=404, detail="User not found")
+        if not auth.is_listable_surveyor_user(row.username, row.display_name, row.mobile):
+            raise HTTPException(status_code=404, detail="User not found")
+        if payload.disabled is None:
+            raise HTTPException(status_code=400, detail="No changes provided")
+        row.disabled = bool(payload.disabled)
+        db.commit()
+        return {"ok": True, "disabled": row.disabled}
+    finally:
+        db.close()
+
+
 @app.delete("/api/survey-users/{user_id}")
-def disable_survey_user(
+def delete_survey_user(
     user_id: int,
     current_user: auth.User = Depends(auth.require_responses_admin),
 ):
@@ -1765,9 +2028,28 @@ def disable_survey_user(
         row = db.query(auth.SurveyUser).filter(auth.SurveyUser.id == user_id).first()
         if not row or getattr(row, "is_responses_admin", False):
             raise HTTPException(status_code=404, detail="User not found")
-        row.disabled = True
+        if not auth.is_listable_surveyor_user(row.username, row.display_name, row.mobile):
+            raise HTTPException(status_code=404, detail="User not found")
+        db.delete(row)
         db.commit()
-        return {"ok": True}
+        return {"ok": True, "deleted": True}
+    finally:
+        db.close()
+
+
+@app.get("/api/assemblies/{assembly_no}/deactivate-preview", response_model=DeactivatePreviewOut)
+def preview_deactivate_assembly(
+    assembly_no: int,
+    current_user: auth.User = Depends(auth.require_responses_admin),
+):
+    db: Session = SessionLocal()
+    try:
+        row = db.query(Assembly).filter(Assembly.assembly_no == assembly_no).first()
+        if not row:
+            raise HTTPException(status_code=404, detail="Assembly not found")
+        label = row.assembly_name_en or f"Assembly {assembly_no}"
+        count = _count_responses_for_assembly(db, assembly_no)
+        return DeactivatePreviewOut(response_count=count, label=label)
     finally:
         db.close()
 
@@ -1787,12 +2069,41 @@ def deactivate_assembly(
                 status_code=501,
                 detail="Soft-delete is not available until is_active is migrated on assembly.",
             )
+        orphaned = _orphan_responses_for_assembly(db, assembly_no)
         db.execute(
-            text("UPDATE assembly SET is_active = 0 WHERE assembly_no = :assembly_no"),
+            text(_sql_set_catalog_inactive("assembly", "assembly_no", "assembly_no")),
             {"assembly_no": assembly_no},
         )
+        if _db_has_column("wards", "is_active"):
+            db.execute(
+                text(_sql_set_catalog_inactive("wards", "assembly_no", "assembly_no")),
+                {"assembly_no": assembly_no},
+            )
         db.commit()
-        return {"ok": True, "assembly_no": assembly_no}
+        return {"ok": True, "assembly_no": assembly_no, "responses_orphaned": orphaned}
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"Could not deactivate assembly: {exc}") from exc
+    finally:
+        db.close()
+
+
+@app.get("/api/wards/{ward_id}/deactivate-preview", response_model=DeactivatePreviewOut)
+def preview_deactivate_ward(
+    ward_id: int,
+    current_user: auth.User = Depends(auth.require_responses_admin),
+):
+    db: Session = SessionLocal()
+    try:
+        row = db.query(Ward).filter(Ward.id == ward_id).first()
+        if not row:
+            raise HTTPException(status_code=404, detail="Ward not found")
+        label = row.ward_name_en or f"Ward #{ward_id}"
+        count = _count_responses_for_ward_name(db, label)
+        return DeactivatePreviewOut(response_count=count, label=label)
     finally:
         db.close()
 
@@ -1812,12 +2123,25 @@ def deactivate_ward(
                 status_code=501,
                 detail="Soft-delete is not available until is_active is migrated on wards.",
             )
+        ward_name = row.ward_name_en or ""
+        orphaned = _orphan_responses_for_ward_name(db, ward_name)
         db.execute(
-            text("UPDATE wards SET is_active = 0 WHERE id = :ward_id"),
+            text(_sql_set_catalog_inactive("wards", "id", "ward_id")),
             {"ward_id": ward_id},
         )
+        if _db_has_column("booths", "is_active"):
+            db.execute(
+                text("UPDATE booths SET is_active = 0 WHERE ward_id = :ward_id"),
+                {"ward_id": ward_id},
+            )
         db.commit()
-        return {"ok": True, "ward_id": ward_id}
+        return {"ok": True, "ward_id": ward_id, "responses_orphaned": orphaned}
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"Could not deactivate ward: {exc}") from exc
     finally:
         db.close()
 
@@ -1845,8 +2169,13 @@ async def import_ward_booths(
 
     raw = await file.read()
     parsed, errors = parse_booth_rows(raw)
-    if not parsed and errors:
-        raise HTTPException(status_code=400, detail="; ".join(errors))
+    if not parsed:
+        detail = "; ".join(errors) if errors else "No booth rows found in spreadsheet"
+        if "openpyxl" in detail.lower():
+            detail = (
+                f"{detail} Run: pip install -r requirements.txt on the API server, then restart the API."
+            )
+        raise HTTPException(status_code=400, detail=detail)
     db: Session = SessionLocal()
     try:
         ward = (
@@ -1914,6 +2243,15 @@ async def import_ward_booths(
                 deactivated += 1
         db.commit()
         return BoothImportOut(inserted=inserted, updated=updated, deactivated=deactivated, errors=errors)
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail=f"Booth import failed: {exc}",
+        ) from exc
     finally:
         db.close()
 
@@ -1940,7 +2278,6 @@ def _to_survey_list_item(
     *,
     expose_audio: bool = True,
 ) -> SurveyListRead:
-    effective_has_audio = has_audio if expose_audio else False
     return SurveyListRead(
         id=survey.id,
         assembly=survey.assembly,
@@ -1969,8 +2306,8 @@ def _to_survey_list_item(
         latitude=survey.latitude,
         longitude=survey.longitude,
         audio_url=survey.audio_url if expose_audio else None,
-        has_audio=effective_has_audio,
-        audio_link=_resolve_audio_link(survey) if expose_audio and effective_has_audio else None,
+        has_audio=bool(has_audio),
+        audio_link=_resolve_audio_link(survey) if expose_audio and has_audio else None,
         dynamic_answers=survey.dynamic_answers,
         review_status=getattr(survey, "review_status", None) or "pending",
         created_at=survey.created_at,
@@ -2032,7 +2369,9 @@ def _filter_surveys_field_records(
     review_status: str,
     dur_min: float | None,
     dur_max: float | None,
+    column_filters: dict[str, list[str]] | None = None,
 ) -> list:
+    from field_record_columns import survey_matches_column_filters
     mode = (ward_mode or "all").strip().lower()
     selected = [part.strip() for part in (ward_selected or "").split(",") if part.strip()]
     review = (review_status or "all").strip().lower()
@@ -2076,7 +2415,33 @@ def _filter_surveys_field_records(
             filtered.append(survey)
         rows = filtered
 
+    if column_filters:
+        rows = [survey for survey in rows if survey_matches_column_filters(survey, column_filters)]
+
     return rows
+
+
+def _field_records_scope_surveys(db: Session, username: str, *, slim: bool = False) -> list:
+    row_pairs = _scoped_survey_row_pairs(db, username, slim=slim)
+    return [survey for survey, _has in row_pairs]
+
+
+def _ward_to_assembly_name_map(db: Session) -> dict[str, str]:
+    assemblies = _sql_list_assemblies(db, include_inactive=True)
+    by_no = {
+        row.assembly_no: (row.assembly_name_en or "").strip() or f"Assembly {row.assembly_no}"
+        for row in assemblies
+    }
+    wards = _sql_list_wards(db, include_inactive=True)
+    mapping: dict[str, str] = {}
+    for ward in wards:
+        name = (ward.ward_name_en or "").strip()
+        if not name or ward.assembly_no is None:
+            continue
+        assembly = by_no.get(ward.assembly_no)
+        if assembly:
+            mapping[name] = assembly
+    return mapping
 
 
 def _survey_dashboard_load_options():
@@ -2121,13 +2486,13 @@ def _scoped_survey_row_pairs(
     db: Session, username: str, *, slim: bool = False
 ) -> list[tuple[SurveyResponse, bool]]:
     if slim:
-        surveys = (
-            db.query(SurveyResponse)
+        rows = (
+            db.query(SurveyResponse, _survey_has_audio_expr().label("has_audio"))
             .options(*_survey_dashboard_load_options())
             .order_by(SurveyResponse.created_at.desc())
             .all()
         )
-        row_pairs = [(survey, False) for survey in surveys]
+        row_pairs = list(rows)
     else:
         rows = (
             db.query(SurveyResponse, _survey_has_audio_expr().label("has_audio"))
@@ -2158,10 +2523,14 @@ def read_surveys(
     review_status: str = Query("all"),
     dur_min: float | None = Query(None, ge=0),
     dur_max: float | None = Query(None, ge=0),
+    column_filters: str = Query(""),
 ):
+    from field_record_columns import parse_column_filters_json
+
     db: Session = SessionLocal()
     try:
         use_slim = slim
+        parsed_column_filters = parse_column_filters_json(column_filters)
         row_pairs = _scoped_survey_row_pairs(db, current_user.username, slim=use_slim)
         scoped_surveys = [survey for survey, _has in row_pairs]
         scoped_total = len(scoped_surveys)
@@ -2175,6 +2544,7 @@ def read_surveys(
             review_status,
             dur_min,
             dur_max,
+            parsed_column_filters,
         )
         filtered_ids = {s.id for s in filtered_surveys}
         filtered_pairs = [(s, ha) for s, ha in row_pairs if s.id in filtered_ids]
@@ -2197,6 +2567,155 @@ def read_surveys(
             unassigned_assembly_count=unassigned_assembly_count,
             unassigned_ward_count=unassigned_ward_count,
         )
+    finally:
+        db.close()
+
+
+@app.get("/api/field-records/column-values", response_model=ColumnValuesOut)
+def field_records_column_values(
+    current_user: auth.User = Depends(auth.require_responses_admin),
+    column: str = Query(..., min_length=1),
+    search: str = Query(""),
+    limit: int = Query(30, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    ward_mode: str = Query("all"),
+    ward_selected: str = Query(""),
+    review_status: str = Query("all"),
+    dur_min: float | None = Query(None, ge=0),
+    dur_max: float | None = Query(None, ge=0),
+    column_filters: str = Query(""),
+):
+    from field_record_columns import distinct_column_values, parse_column_filters_json
+
+    db: Session = SessionLocal()
+    try:
+        parsed_filters = parse_column_filters_json(column_filters)
+        parsed_filters.pop(column, None)
+        scoped = _field_records_scope_surveys(db, current_user.username, slim=True)
+        filtered = _filter_surveys_field_records(
+            scoped,
+            ward_mode,
+            ward_selected,
+            review_status,
+            dur_min,
+            dur_max,
+            parsed_filters,
+        )
+        items, total = distinct_column_values(
+            filtered,
+            column,
+            search=search,
+            limit=limit,
+            offset=offset,
+        )
+        return ColumnValuesOut(items=items, total=total, limit=limit, offset=offset)
+    finally:
+        db.close()
+
+
+@app.get("/api/volunteer-analysis", response_model=PaginatedVolunteerAnalysisOut)
+def volunteer_analysis_rows(
+    current_user: auth.User = Depends(auth.require_responses_admin),
+    view: str = Query("surveyor"),
+    sort: str = Query("responses"),
+    limit: int = Query(25, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    assembly_mode: str = Query("all"),
+    assembly_selected: str = Query(""),
+    ward_mode: str = Query("all"),
+    ward_selected: str = Query(""),
+    column_filters: str = Query(""),
+):
+    from field_record_columns import parse_column_filters_json
+    import volunteer_analysis as va
+
+    db: Session = SessionLocal()
+    try:
+        ward_map = _ward_to_assembly_name_map(db)
+        scoped = _field_records_scope_surveys(db, current_user.username, slim=True)
+        assembly_selected_list = [p.strip() for p in (assembly_selected or "").split(",") if p.strip()]
+        ward_selected_list = [p.strip() for p in (ward_selected or "").split(",") if p.strip()]
+
+        def assembly_for(survey):
+            return va.effective_assembly_for_survey(survey, ward_map)
+
+        rows_in_scope = va.filter_by_assembly_selection(
+            scoped, assembly_mode, assembly_selected_list, assembly_for
+        )
+        rows_in_scope = va.filter_by_ward_selection(
+            rows_in_scope,
+            ward_mode,
+            ward_selected_list,
+            lambda s: (getattr(s, "gba_ward", None) or ""),
+        )
+        aggregated = va.aggregate_rows(rows_in_scope, view, assembly_for)
+        parsed_filters = parse_column_filters_json(column_filters)
+        if parsed_filters:
+            aggregated = [row for row in aggregated if va.analysis_matches_column_filters(row, parsed_filters)]
+        aggregated = va.sort_analysis_rows(aggregated, sort)
+        total = len(aggregated)
+        page = aggregated[offset : offset + limit]
+        return PaginatedVolunteerAnalysisOut(
+            items=[VolunteerAnalysisRowOut(**row) for row in page],
+            total=total,
+            limit=limit,
+            offset=offset,
+        )
+    finally:
+        db.close()
+
+
+@app.get("/api/volunteer-analysis/column-values", response_model=ColumnValuesOut)
+def volunteer_analysis_column_values(
+    current_user: auth.User = Depends(auth.require_responses_admin),
+    column: str = Query(..., min_length=1),
+    view: str = Query("surveyor"),
+    sort: str = Query("responses"),
+    search: str = Query(""),
+    limit: int = Query(30, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    assembly_mode: str = Query("all"),
+    assembly_selected: str = Query(""),
+    ward_mode: str = Query("all"),
+    ward_selected: str = Query(""),
+    column_filters: str = Query(""),
+):
+    from field_record_columns import parse_column_filters_json
+    import volunteer_analysis as va
+
+    db: Session = SessionLocal()
+    try:
+        ward_map = _ward_to_assembly_name_map(db)
+        scoped = _field_records_scope_surveys(db, current_user.username, slim=True)
+        assembly_selected_list = [p.strip() for p in (assembly_selected or "").split(",") if p.strip()]
+        ward_selected_list = [p.strip() for p in (ward_selected or "").split(",") if p.strip()]
+
+        def assembly_for(survey):
+            return va.effective_assembly_for_survey(survey, ward_map)
+
+        rows_in_scope = va.filter_by_assembly_selection(
+            scoped, assembly_mode, assembly_selected_list, assembly_for
+        )
+        rows_in_scope = va.filter_by_ward_selection(
+            rows_in_scope,
+            ward_mode,
+            ward_selected_list,
+            lambda s: (getattr(s, "gba_ward", None) or ""),
+        )
+        aggregated = va.aggregate_rows(rows_in_scope, view, assembly_for)
+        parsed_filters = parse_column_filters_json(column_filters)
+        parsed_filters.pop(column, None)
+        if parsed_filters:
+            aggregated = [row for row in aggregated if va.analysis_matches_column_filters(row, parsed_filters)]
+        aggregated = va.sort_analysis_rows(aggregated, sort)
+        items, total = va.analysis_distinct_column_values(
+            aggregated,
+            column,
+            search=search,
+            limit=limit,
+            offset=offset,
+        )
+        return ColumnValuesOut(items=items, total=total, limit=limit, offset=offset)
     finally:
         db.close()
 
@@ -2485,16 +3004,11 @@ async def create_survey(
 
 
 @app.get("/api/assemblies", response_model=List[AssemblyOut])
-def get_assemblies():
-    """Get all assemblies from database."""
+def get_assemblies(include_inactive: bool = Query(False)):
+    """Get assemblies (active only by default)."""
     db: Session = SessionLocal()
     try:
-        return (
-            db.query(Assembly)
-            .filter(Assembly.assembly_name_en.isnot(None))
-            .order_by(Assembly.assembly_name_en)
-            .all()
-        )
+        return _sql_list_assemblies(db, include_inactive=include_inactive)
     finally:
         db.close()
 
@@ -2529,14 +3043,14 @@ def create_assembly(payload: AssemblyCreate):
 
 
 @app.get("/api/wards", response_model=List[WardOut])
-def get_wards(assembly_no: int | None = None):
-    """Get wards, optionally filtered by assembly_no."""
+def get_wards(
+    assembly_no: int | None = None,
+    include_inactive: bool = Query(False),
+):
+    """Get wards, optionally filtered by assembly_no (active only by default)."""
     db: Session = SessionLocal()
     try:
-        query = db.query(Ward).filter(Ward.ward_name_en.isnot(None))
-        if assembly_no is not None:
-            query = query.filter(Ward.assembly_no == assembly_no)
-        return query.order_by(Ward.ward_name_en).all()
+        return _sql_list_wards(db, assembly_no, include_inactive=include_inactive)
     finally:
         db.close()
 
@@ -2562,13 +3076,10 @@ def create_ward(payload: WardCreate):
 
 @app.get("/api/booths", response_model=List[BoothOut])
 def get_booths(ward_id: int | None = None):
-    """Get all booths with booth_no, optionally filtered by ward_id."""
+    """Get active booths with booth_no, optionally filtered by ward_id."""
     db: Session = SessionLocal()
     try:
-        query = db.query(Booth)
-        if ward_id:
-            query = query.filter(Booth.ward_id == ward_id)
-        return query.all()
+        return _sql_list_booths(db, ward_id)
     finally:
         db.close()
 
