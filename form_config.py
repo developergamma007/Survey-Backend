@@ -30,14 +30,24 @@ DEFAULT_FORM_CONFIG: dict = {
 }
 
 
+def _pick_known_field_flags(raw_map: dict | None, defaults: dict[str, bool]) -> dict[str, bool]:
+    out = deepcopy(defaults)
+    if not isinstance(raw_map, dict):
+        return out
+    for key in defaults:
+        if key in raw_map:
+            out[key] = bool(raw_map[key])
+    return out
+
+
 def normalize_form_config(raw: dict | None) -> dict:
     base = deepcopy(DEFAULT_FORM_CONFIG)
     if not raw:
         return base
     if isinstance(raw.get("surveyorFields"), dict):
-        base["surveyorFields"].update({k: bool(v) for k, v in raw["surveyorFields"].items()})
+        base["surveyorFields"] = _pick_known_field_flags(raw["surveyorFields"], base["surveyorFields"])
     if isinstance(raw.get("voterFields"), dict):
-        base["voterFields"].update({k: bool(v) for k, v in raw["voterFields"].items()})
+        base["voterFields"] = _pick_known_field_flags(raw["voterFields"], base["voterFields"])
     if "enableVoterSearch" in raw:
         base["enableVoterSearch"] = bool(raw["enableVoterSearch"])
     if "manualEntryWhenApiEmpty" in raw:

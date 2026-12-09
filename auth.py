@@ -277,6 +277,11 @@ def can_download_csv(username: str | None) -> bool:
     return is_responses_admin(username) and not is_field_supervisor(username)
 
 
+def can_configure_form_fields(username: str | None) -> bool:
+    """Assembly/platform admins only (not field supervisors)."""
+    return is_responses_admin(username) and not is_field_supervisor(username)
+
+
 def field_record_view_mode(username: str | None) -> str:
     return "supervisor" if is_field_supervisor(username) else "full"
 

@@ -983,6 +983,68 @@ def _form_config_resolved_from(
     return "defaults"
 
 
+def _save_global_form_config_sql(serialized: str) -> None:
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                """
+                INSERT INTO survey.survey_form_config (id, config_json)
+                VALUES (1, :cfg)
+                ON CONFLICT (id) DO UPDATE SET config_json = EXCLUDED.config_json
+                """
+            ),
+            {"cfg": serialized},
+        )
+
+
+def _save_assembly_form_config_sql(assembly_no: int, serialized: str) -> None:
+    with engine.begin() as conn:
+        updated = conn.execute(
+            text(
+                """
+                UPDATE survey.survey_form_config_scope
+                SET config_json = :cfg
+                WHERE assembly_no = :asm AND ward_id IS NULL
+                """
+            ),
+            {"cfg": serialized, "asm": assembly_no},
+        ).rowcount
+        if not updated:
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO survey.survey_form_config_scope (assembly_no, ward_id, config_json)
+                    VALUES (:asm, NULL, :cfg)
+                    """
+                ),
+                {"cfg": serialized, "asm": assembly_no},
+            )
+
+
+def _save_ward_form_config_sql(assembly_no: int | None, ward_id: int, serialized: str) -> None:
+    with engine.begin() as conn:
+        updated = conn.execute(
+            text(
+                """
+                UPDATE survey.survey_form_config_scope
+                SET config_json = :cfg, assembly_no = :asm
+                WHERE ward_id = :ward
+                """
+            ),
+            {"cfg": serialized, "asm": assembly_no, "ward": ward_id},
+        ).rowcount
+        if not updated:
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO survey.survey_form_config_scope (assembly_no, ward_id, config_json)
+                    VALUES (:asm, :ward, :cfg)
+                    """
+                ),
+                {"cfg": serialized, "asm": assembly_no, "ward": ward_id},
+            )
+
+
 def _save_scoped_form_config(
     db: Session,
     config: dict,
@@ -991,6 +1053,37 @@ def _save_scoped_form_config(
 ) -> dict:
     serialized = form_config.dump_form_config_json(config)
 
+    try:
+        return _save_scoped_form_config_orm(db, config, serialized, assembly_no, ward_id)
+    except Exception as exc:
+        db.rollback()
+        print(f"[form-config] ORM save failed, trying SQL fallback: {exc}")
+        try:
+            if ward_id is not None:
+                ward = db.query(Ward).filter(Ward.id == ward_id).first()
+                if not ward:
+                    raise HTTPException(status_code=404, detail="Ward not found")
+                asm_no = assembly_no if assembly_no is not None else ward.assembly_no
+                _save_ward_form_config_sql(asm_no, ward_id, serialized)
+            elif assembly_no is not None:
+                _save_assembly_form_config_sql(assembly_no, serialized)
+            else:
+                _save_global_form_config_sql(serialized)
+            return config
+        except HTTPException:
+            raise
+        except Exception as sql_exc:
+            print(f"[form-config] SQL fallback save failed: {sql_exc}")
+            raise HTTPException(status_code=500, detail="Could not save form field settings") from sql_exc
+
+
+def _save_scoped_form_config_orm(
+    db: Session,
+    config: dict,
+    serialized: str,
+    assembly_no: int | None = None,
+    ward_id: int | None = None,
+) -> dict:
     if ward_id is not None:
         ward = db.query(Ward).filter(Ward.id == ward_id).first()
         if not ward:
@@ -2831,6 +2924,11 @@ def update_survey_form_config(
     ward_id: int | None = Query(None),
     current_user: auth.User = Depends(auth.require_responses_admin),
 ):
+    if not auth.can_configure_form_fields(current_user.username):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Field supervisors cannot change form field settings.",
+        )
     db: Session = SessionLocal()
     try:
         raw = payload.model_dump(exclude_unset=True)
@@ -2845,7 +2943,7 @@ def update_survey_form_config(
         if _admin_assembly_scope_no(current_user.username) is not None and scope_asm is None and scope_ward is None:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="Select an assembly or ward in your assigned assembly.",
+                detail="Choose an assembly or ward in Configuration Scope. Global defaults are only for platform admins.",
             )
         normalized = form_config.config_from_update(raw)
         saved = _save_scoped_form_config(
