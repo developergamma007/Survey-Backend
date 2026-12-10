@@ -859,6 +859,16 @@ class FormConfigOut(BaseModel):
     resolvedFrom: str | None = None
 
 
+class SurveyBootstrapOut(BaseModel):
+    """Ward-linked survey: one round trip for scope, booths, form config, and questions."""
+
+    ward: WardOut | None = None
+    assembly: AssemblyOut | None = None
+    booths: list[BoothOut] = []
+    form_config: FormConfigOut
+    questions: list[QuestionOut] = []
+
+
 class FormConfigUpdate(BaseModel):
     surveyorFields: dict[str, bool] | None = None
     voterFields: dict[str, bool] | None = None
@@ -2967,6 +2977,112 @@ def download_response_audio(
             )
 
         raise HTTPException(status_code=404, detail="No audio for this survey")
+    finally:
+        db.close()
+
+
+def _normalize_survey_ward_link(raw: str) -> str:
+    from urllib.parse import unquote
+
+    value = (raw or "").strip()
+    for _ in range(3):
+        try:
+            decoded = unquote(value)
+            if decoded == value:
+                break
+            value = decoded.strip()
+        except Exception:
+            break
+    return " ".join(value.split()).lower()
+
+
+def _find_ward_row_for_survey_link(db: Session, linked: str) -> dict | None:
+    target = _normalize_survey_ward_link(linked)
+    if not target:
+        return None
+    local_sel = ", ward_name_local" if _db_has_column("wards", "ward_name_local") else ""
+    active_sel = ", is_active" if _db_has_column("wards", "is_active") else ""
+    active_clause = _sql_active_clause("wards")
+    row = (
+        db.execute(
+            text(
+                f"""
+                SELECT id, ward_name_en, assembly_no{local_sel}{active_sel}
+                FROM wards
+                WHERE ward_name_en IS NOT NULL{active_clause}
+                  AND lower(regexp_replace(trim(ward_name_en), '\\s+', ' ', 'g')) = :target
+                LIMIT 1
+                """
+            ),
+            {"target": target},
+        )
+        .mappings()
+        .first()
+    )
+    return dict(row) if row else None
+
+
+@app.get("/api/survey-bootstrap", response_model=SurveyBootstrapOut)
+def get_survey_bootstrap(ward: str = Query(..., min_length=1)):
+    """
+    Resolve ?ward= survey link in one query batch: ward, assembly label, booths, form config, questions.
+    Avoids downloading full /api/wards and /api/assemblies catalogs on mobile networks.
+    """
+    db: Session = SessionLocal()
+    try:
+        ward_row = _find_ward_row_for_survey_link(db, ward)
+        if not ward_row:
+            defaults = _resolve_form_config(db, assembly_no=None, ward_id=None)
+            source = _form_config_resolved_from(db, assembly_no=None, ward_id=None)
+            return SurveyBootstrapOut(
+                ward=None,
+                assembly=None,
+                booths=[],
+                form_config=FormConfigOut(**defaults, resolvedFrom=source),
+                questions=[],
+            )
+
+        ward_id = int(ward_row["id"])
+        asm_no = ward_row.get("assembly_no")
+        assembly_no = int(asm_no) if asm_no is not None else None
+        local_sel = bool(_db_has_column("wards", "ward_name_local"))
+        active_sel = bool(_db_has_column("wards", "is_active"))
+        is_active = None
+        if active_sel:
+            raw = ward_row.get("is_active")
+            is_active = raw in (None, True, 1, "1", "t", "true")
+        ward_out = WardOut(
+            id=ward_id,
+            ward_name_en=ward_row.get("ward_name_en"),
+            ward_name_local=ward_row.get("ward_name_local") if local_sel else None,
+            assembly_no=assembly_no,
+            is_active=is_active,
+        )
+
+        assembly_out: AssemblyOut | None = None
+        if assembly_no:
+            asm = db.query(Assembly).filter(Assembly.assembly_no == assembly_no).first()
+            if asm:
+                assembly_out = AssemblyOut.model_validate(asm)
+            else:
+                assembly_out = AssemblyOut(
+                    assembly_no=assembly_no,
+                    assembly_name_en=f"Assembly {assembly_no}",
+                )
+
+        booths = _sql_list_booths(db, ward_id)
+        cfg = _resolve_form_config(db, assembly_no=assembly_no, ward_id=ward_id)
+        source = _form_config_resolved_from(db, assembly_no=assembly_no, ward_id=ward_id)
+        questions = (
+            db.query(Question).filter(Question.ward_id == ward_id).order_by(Question.id).all()
+        )
+        return SurveyBootstrapOut(
+            ward=ward_out,
+            assembly=assembly_out,
+            booths=booths,
+            form_config=FormConfigOut(**cfg, resolvedFrom=source),
+            questions=[QuestionOut.model_validate(q) for q in questions],
+        )
     finally:
         db.close()
 
