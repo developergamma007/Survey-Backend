@@ -15,7 +15,7 @@ from pathlib import Path
 from fastapi.responses import FileResponse, Response
 from fastapi.security import OAuth2PasswordRequestForm
 from pydantic import BaseModel, field_validator
-from sqlalchemy import Column, DateTime, Float, ForeignKey, Integer, String, Text, create_engine, func, or_, text
+from sqlalchemy import Column, DateTime, Float, ForeignKey, Integer, String, Text, and_, create_engine, func, or_, text
 from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import Session, defer, load_only, relationship, sessionmaker
@@ -2350,8 +2350,12 @@ async def import_ward_booths(
 
 
 def _survey_has_audio_expr():
-    return or_(
+    audio_url_present = and_(
         SurveyResponse.audio_url.isnot(None),
+        func.length(func.trim(SurveyResponse.audio_url)) > 0,
+    )
+    return or_(
+        audio_url_present,
         func.coalesce(func.length(SurveyResponse.audio_base64), 0) > 50,
     )
 
