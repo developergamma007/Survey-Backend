@@ -44,6 +44,7 @@ SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 
 _DB_COLUMN_EXISTS: dict[tuple[str, str], bool] = {}
+_DB_COLUMN_DATA_TYPE: dict[tuple[str, str], str | None] = {}
 
 
 def _db_has_column(table_name: str, column_name: str) -> bool:
@@ -77,6 +78,82 @@ def _db_has_column(table_name: str, column_name: str) -> bool:
 
 def _invalidate_db_column_cache(table_name: str, column_name: str) -> None:
     _DB_COLUMN_EXISTS.pop((table_name, column_name), None)
+    _DB_COLUMN_DATA_TYPE.pop((table_name, column_name), None)
+
+
+def _db_column_data_type(table_name: str, column_name: str) -> str | None:
+    """Postgres information_schema data_type (e.g. boolean, integer), cached."""
+    key = (table_name, column_name)
+    if key in _DB_COLUMN_DATA_TYPE:
+        return _DB_COLUMN_DATA_TYPE[key]
+    if not _db_has_column(table_name, column_name):
+        _DB_COLUMN_DATA_TYPE[key] = None
+        return None
+    db = SessionLocal()
+    try:
+        row = db.execute(
+            text(
+                """
+                SELECT data_type
+                FROM information_schema.columns
+                WHERE table_schema = 'public'
+                  AND table_name = :table_name
+                  AND column_name = :column_name
+                LIMIT 1
+                """
+            ),
+            {"table_name": table_name, "column_name": column_name},
+        ).first()
+        data_type = (row[0] or "").lower() if row else None
+    except Exception:
+        data_type = None
+    finally:
+        db.close()
+    _DB_COLUMN_DATA_TYPE[key] = data_type
+    return data_type
+
+
+def _catalog_is_active_db_value(table_name: str, active: bool):
+    """Postgres boolean is_active on prod; integer on some legacy DBs."""
+    data_type = _db_column_data_type(table_name, "is_active")
+    if data_type in {"integer", "smallint", "bigint"}:
+        return 1 if active else 0
+    return active
+
+
+def _catalog_row_is_active(raw: object) -> bool:
+    if raw is None:
+        return True
+    if raw is True:
+        return True
+    if raw is False:
+        return False
+    if isinstance(raw, int):
+        return raw != 0
+    if isinstance(raw, str):
+        s = raw.strip().lower()
+        if s in {"0", "false", "f", "no", "n"}:
+            return False
+        if s in {"", "1", "t", "true", "yes", "y"}:
+            return True
+        return bool(s)
+    return bool(raw)
+
+
+def _set_catalog_row_active(
+    db: Session,
+    table_name: str,
+    pk_column: str,
+    pk_value: int,
+    *,
+    active: bool,
+) -> None:
+    if not _db_has_column(table_name, "is_active"):
+        return
+    db.execute(
+        text(f"UPDATE {table_name} SET is_active = :active_val WHERE {pk_column} = :pk_val"),
+        {"active_val": _catalog_is_active_db_value(table_name, active), "pk_val": pk_value},
+    )
 
 
 def _is_missing_is_active_column(exc: BaseException) -> bool:
@@ -186,10 +263,6 @@ def _sql_active_clause(table_name: str) -> str:
         return ""
     # Postgres-safe for BOOLEAN or INTEGER is_active (avoid `integer = TRUE` operator error).
     return " AND (is_active IS NULL OR COALESCE(is_active::int, 1) = 1)"
-
-
-def _sql_set_catalog_inactive(table_name: str, pk_column: str, param_name: str) -> str:
-    return f"UPDATE {table_name} SET is_active = 0 WHERE {pk_column} = :{param_name}"
 
 
 def _sql_list_assemblies(db: Session, *, include_inactive: bool = False) -> list[AssemblyOut]:
@@ -2163,14 +2236,14 @@ def deactivate_assembly(
                 detail="Soft-delete is not available until is_active is migrated on assembly.",
             )
         orphaned = _orphan_responses_for_assembly(db, assembly_no)
-        db.execute(
-            text(_sql_set_catalog_inactive("assembly", "assembly_no", "assembly_no")),
-            {"assembly_no": assembly_no},
-        )
+        _set_catalog_row_active(db, "assembly", "assembly_no", assembly_no, active=False)
         if _db_has_column("wards", "is_active"):
             db.execute(
-                text(_sql_set_catalog_inactive("wards", "assembly_no", "assembly_no")),
-                {"assembly_no": assembly_no},
+                text("UPDATE wards SET is_active = :active_val WHERE assembly_no = :assembly_no"),
+                {
+                    "active_val": _catalog_is_active_db_value("wards", False),
+                    "assembly_no": assembly_no,
+                },
             )
         db.commit()
         return {"ok": True, "assembly_no": assembly_no, "responses_orphaned": orphaned}
@@ -2218,14 +2291,14 @@ def deactivate_ward(
             )
         ward_name = row.ward_name_en or ""
         orphaned = _orphan_responses_for_ward_name(db, ward_name)
-        db.execute(
-            text(_sql_set_catalog_inactive("wards", "id", "ward_id")),
-            {"ward_id": ward_id},
-        )
+        _set_catalog_row_active(db, "wards", "id", ward_id, active=False)
         if _db_has_column("booths", "is_active"):
             db.execute(
-                text("UPDATE booths SET is_active = 0 WHERE ward_id = :ward_id"),
-                {"ward_id": ward_id},
+                text("UPDATE booths SET is_active = :active_val WHERE ward_id = :ward_id"),
+                {
+                    "active_val": _catalog_is_active_db_value("booths", False),
+                    "ward_id": ward_id,
+                },
             )
         db.commit()
         return {"ok": True, "ward_id": ward_id, "responses_orphaned": orphaned}
@@ -2294,10 +2367,7 @@ async def import_ward_booths(
             if existing:
                 existing.booth_add_en = item["booth_add_en"]
                 if booths_active_supported:
-                    db.execute(
-                        text("UPDATE booths SET is_active = 1 WHERE id = :id"),
-                        {"id": existing.id},
-                    )
+                    _set_catalog_row_active(db, "booths", "id", existing.id, active=True)
                 updated += 1
             else:
                 booth = Booth(
@@ -2308,10 +2378,7 @@ async def import_ward_booths(
                 db.add(booth)
                 db.flush()
                 if booths_active_supported:
-                    db.execute(
-                        text("UPDATE booths SET is_active = 1 WHERE id = :id"),
-                        {"id": booth.id},
-                    )
+                    _set_catalog_row_active(db, "booths", "id", booth.id, active=True)
                 inserted += 1
         if mode == "replace" and booths_active_supported:
             stale = (
@@ -2327,12 +2394,9 @@ async def import_ward_booths(
                     text("SELECT is_active FROM booths WHERE id = :id"),
                     {"id": booth.id},
                 ).first()
-                if active_row is not None and active_row[0] in (0, False):
+                if active_row is not None and not _catalog_row_is_active(active_row[0]):
                     continue
-                db.execute(
-                    text("UPDATE booths SET is_active = 0 WHERE id = :id"),
-                    {"id": booth.id},
-                )
+                _set_catalog_row_active(db, "booths", "id", booth.id, active=False)
                 deactivated += 1
         db.commit()
         return BoothImportOut(inserted=inserted, updated=updated, deactivated=deactivated, errors=errors)
