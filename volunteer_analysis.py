@@ -64,14 +64,28 @@ def _format_ist_day(day_key: str) -> str:
         return day_key
 
 
+def _as_ist(iso: str) -> datetime | None:
+    try:
+        dt = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    try:
+        from zoneinfo import ZoneInfo
+
+        return dt.astimezone(ZoneInfo("Asia/Kolkata"))
+    except Exception:
+        return dt
+
+
 def _format_latest(iso: str | None) -> str:
     if not iso:
         return "-"
-    try:
-        dt = datetime.fromisoformat(iso.replace("Z", "+00:00"))
-        return dt.strftime("%m/%d/%Y, %I:%M:%S %p")
-    except ValueError:
+    dt = _as_ist(iso)
+    if dt is None:
         return "-"
+    return dt.strftime("%d %b %Y, %I:%M:%S %p")
 
 
 def filter_by_assembly_selection(

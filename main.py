@@ -487,6 +487,8 @@ class SurveyResponse(Base):
     review_status = Column(String(32), default="pending", nullable=True)
     reviewed_at = Column(DateTime, nullable=True)
     reviewed_by = Column(String(255), nullable=True)
+    deleted_at = Column(DateTime, nullable=True)
+    deleted_by = Column(String(255), nullable=True)
     client_submission_id = Column(String(64), nullable=True, index=True)
 
     created_at = Column(DateTime, default=datetime.utcnow)
@@ -515,6 +517,7 @@ class Ward(Base):
         cascade="all, delete-orphan",
         foreign_keys="Question.ward_id",
         primaryjoin="Ward.id == Question.ward_id",
+        order_by="Question.sort_order, Question.id",
     )
 
 
@@ -526,6 +529,7 @@ class Question(Base):
     ward_id = Column(Integer, ForeignKey("wards.id"))
     text = Column(Text)
     options = Column(Text)  # Store as comma-separated or JSON string
+    sort_order = Column(Integer, nullable=True)
 
     ward = relationship(
         "Ward",
@@ -653,6 +657,7 @@ class QuestionOut(BaseModel):
     id: int
     text: str
     options: str
+    sort_order: int | None = None
 
     class Config:
         from_attributes = True
@@ -2030,6 +2035,7 @@ def get_my_survey_entry_count(current_user: auth.User = Depends(auth.get_current
         count = (
             db.query(func.count(SurveyResponse.id))
             .filter(SurveyResponse.surveyor_mobile == mobile)
+            .filter(SurveyResponse.deleted_at.is_(None))
             .scalar()
         )
         return SurveyorEntryCountOut(entry_count=int(count or 0))
@@ -2054,6 +2060,7 @@ def get_my_survey_entry_summary(current_user: auth.User = Depends(auth.get_curre
                 func.count(SurveyResponse.id),
             )
             .filter(SurveyResponse.surveyor_mobile == mobile)
+            .filter(SurveyResponse.deleted_at.is_(None))
             .group_by(SurveyResponse.polling_station_number, SurveyResponse.polling_station_name)
             .order_by(func.count(SurveyResponse.id).desc())
             .all()
@@ -2075,6 +2082,7 @@ def get_my_survey_entry_summary(current_user: auth.User = Depends(auth.get_curre
             total = int(
                 db.query(func.count(SurveyResponse.id))
                 .filter(SurveyResponse.surveyor_mobile == mobile)
+                .filter(SurveyResponse.deleted_at.is_(None))
                 .scalar()
                 or 0
             )
@@ -2111,9 +2119,40 @@ def delete_responses_bulk(
         allowed_ids = [s.id for s in allowed]
         if not allowed_ids:
             return {"deleted": 0}
-        db.query(SurveyResponse).filter(SurveyResponse.id.in_(allowed_ids)).delete(synchronize_session=False)
+        now = datetime.utcnow()
+        deleted = 0
+        for survey in allowed:
+            if getattr(survey, "deleted_at", None) is not None:
+                continue
+            survey.deleted_at = now
+            survey.deleted_by = current_user.username
+            deleted += 1
         db.commit()
-        return {"deleted": len(allowed_ids)}
+        return {"deleted": deleted}
+    finally:
+        db.close()
+
+
+@app.post("/api/responses/restore")
+def restore_responses(
+    payload: ResponseBulkDeleteIn,
+    current_user: auth.User = Depends(auth.require_responses_admin),
+):
+    _assert_can_mutate_responses(current_user.username)
+    if not payload.ids:
+        return {"restored": 0}
+    db: Session = SessionLocal()
+    try:
+        allowed = _survey_ids_in_scope(db, current_user.username, payload.ids)
+        restored = 0
+        for survey in allowed:
+            if getattr(survey, "deleted_at", None) is None:
+                continue
+            survey.deleted_at = None
+            survey.deleted_by = None
+            restored += 1
+        db.commit()
+        return {"restored": restored}
     finally:
         db.close()
 
@@ -2263,6 +2302,150 @@ def deactivate_assembly(
     except Exception as exc:
         db.rollback()
         raise HTTPException(status_code=500, detail=f"Could not deactivate assembly: {exc}") from exc
+    finally:
+        db.close()
+
+
+@app.delete("/api/assemblies/{assembly_no}")
+def delete_assembly(
+    assembly_no: int,
+    current_user: auth.User = Depends(auth.require_responses_admin),
+):
+    """Permanently remove an assembly, its wards, booths, and ward questions."""
+    scopes = auth.get_admin_assembly_scope_nos(current_user.username)
+    if scopes is not None and assembly_no not in scopes:
+        raise HTTPException(status_code=404, detail="Assembly not found")
+    db: Session = SessionLocal()
+    try:
+        row = db.query(Assembly).filter(Assembly.assembly_no == assembly_no).first()
+        if not row:
+            raise HTTPException(status_code=404, detail="Assembly not found")
+        orphaned = _orphan_responses_for_assembly(db, assembly_no)
+        wards = db.query(Ward).filter(Ward.assembly_no == assembly_no).all()
+        ward_ids = [w.id for w in wards]
+        if ward_ids:
+            db.query(Question).filter(Question.ward_id.in_(ward_ids)).delete(synchronize_session=False)
+            db.query(Booth).filter(Booth.ward_id.in_(ward_ids)).delete(synchronize_session=False)
+            db.query(SurveyFormConfigScope).filter(SurveyFormConfigScope.ward_id.in_(ward_ids)).delete(
+                synchronize_session=False
+            )
+            db.query(Ward).filter(Ward.id.in_(ward_ids)).delete(synchronize_session=False)
+        db.query(SurveyFormConfigScope).filter(SurveyFormConfigScope.assembly_no == assembly_no).delete(
+            synchronize_session=False
+        )
+        db.execute(
+            text("DELETE FROM survey.survey_admin_assembly_scopes WHERE assembly_no = :assembly_no"),
+            {"assembly_no": assembly_no},
+        )
+        db.delete(row)
+        db.commit()
+        return {
+            "ok": True,
+            "assembly_no": assembly_no,
+            "wards_deleted": len(ward_ids),
+            "responses_orphaned": orphaned,
+        }
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"Could not delete assembly: {exc}") from exc
+    finally:
+        db.close()
+
+
+def _surveys_with_audio_for_assembly(db: Session, assembly_no: int) -> list[SurveyResponse]:
+    row = db.query(Assembly).filter(Assembly.assembly_no == assembly_no).first()
+    if not row:
+        return []
+    asm_name = (row.assembly_name_en or "").strip()
+    ward_names = [
+        (w.ward_name_en or "").strip()
+        for w in db.query(Ward).filter(Ward.assembly_no == assembly_no).all()
+        if (w.ward_name_en or "").strip()
+    ]
+    filters = []
+    if asm_name:
+        filters.append(func.trim(SurveyResponse.assembly) == asm_name)
+    if ward_names:
+        filters.append(SurveyResponse.gba_ward.in_(ward_names))
+    if not filters:
+        return []
+    has_audio = or_(
+        and_(SurveyResponse.audio_url.isnot(None), func.length(func.trim(SurveyResponse.audio_url)) > 0),
+        func.coalesce(func.length(SurveyResponse.audio_base64), 0) > 50,
+    )
+    return db.query(SurveyResponse).filter(or_(*filters), has_audio).all()
+
+
+def _assert_assembly_in_admin_scope(username: str, assembly_no: int) -> None:
+    scopes = auth.get_admin_assembly_scope_nos(username)
+    if scopes is not None and assembly_no not in scopes:
+        raise HTTPException(status_code=404, detail="Assembly not found")
+
+
+@app.get("/api/assemblies/{assembly_no}/audio-delete-preview")
+def preview_delete_assembly_audio(
+    assembly_no: int,
+    current_user: auth.User = Depends(auth.require_responses_admin),
+):
+    _assert_can_mutate_responses(current_user.username)
+    _assert_assembly_in_admin_scope(current_user.username, assembly_no)
+    db: Session = SessionLocal()
+    try:
+        row = db.query(Assembly).filter(Assembly.assembly_no == assembly_no).first()
+        if not row:
+            raise HTTPException(status_code=404, detail="Assembly not found")
+        surveys = _surveys_with_audio_for_assembly(db, assembly_no)
+        return {
+            "assembly_no": assembly_no,
+            "label": row.assembly_name_en or f"Assembly {assembly_no}",
+            "audio_count": len(surveys),
+        }
+    finally:
+        db.close()
+
+
+@app.delete("/api/assemblies/{assembly_no}/audio")
+def delete_assembly_audio(
+    assembly_no: int,
+    current_user: auth.User = Depends(auth.require_responses_admin),
+):
+    """Remove stored survey audio for one assembly. Response answers are kept."""
+    _assert_can_mutate_responses(current_user.username)
+    _assert_assembly_in_admin_scope(current_user.username, assembly_no)
+    db: Session = SessionLocal()
+    try:
+        row = db.query(Assembly).filter(Assembly.assembly_no == assembly_no).first()
+        if not row:
+            raise HTTPException(status_code=404, detail="Assembly not found")
+        surveys = _surveys_with_audio_for_assembly(db, assembly_no)
+        deleted = 0
+        s3_failed = 0
+        for survey in surveys:
+            key = (survey.audio_url or "").strip()
+            if key:
+                try:
+                    s3_storage.delete_audio_object(key)
+                except Exception:
+                    s3_failed += 1
+            survey.audio_url = None
+            survey.audio_base64 = None
+            deleted += 1
+        db.commit()
+        return {
+            "ok": True,
+            "assembly_no": assembly_no,
+            "audio_deleted": deleted,
+            "s3_failed": s3_failed,
+        }
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"Could not delete assembly audio: {exc}") from exc
     finally:
         db.close()
 
@@ -2592,6 +2775,24 @@ def _filter_surveys_field_records(
     return rows
 
 
+def _survey_is_deleted(survey: SurveyResponse) -> bool:
+    return getattr(survey, "deleted_at", None) is not None
+
+
+def _apply_record_set(surveys: list, record_set: str) -> list:
+    mode = (record_set or "active").strip().lower()
+    if mode == "deleted":
+        return [survey for survey in surveys if _survey_is_deleted(survey)]
+    active = [survey for survey in surveys if not _survey_is_deleted(survey)]
+    if mode == "insights":
+        return [
+            survey
+            for survey in active
+            if (getattr(survey, "review_status", None) or "pending").strip().lower() == "approved"
+        ]
+    return active
+
+
 def _field_records_scope_surveys(db: Session, username: str, *, slim: bool = False) -> list:
     row_pairs = _scoped_survey_row_pairs(db, username, slim=slim)
     return [survey for survey, _has in row_pairs]
@@ -2647,6 +2848,7 @@ def _survey_dashboard_load_options():
             SurveyResponse.audio_url,
             SurveyResponse.dynamic_answers,
             SurveyResponse.review_status,
+            SurveyResponse.deleted_at,
             SurveyResponse.created_at,
         ),
         defer(SurveyResponse.audio_base64),
@@ -2695,6 +2897,7 @@ def read_surveys(
     dur_min: float | None = Query(None, ge=0),
     dur_max: float | None = Query(None, ge=0),
     column_filters: str = Query(""),
+    record_set: str = Query("active"),
 ):
     from field_record_columns import parse_column_filters_json
 
@@ -2703,7 +2906,7 @@ def read_surveys(
         use_slim = slim
         parsed_column_filters = parse_column_filters_json(column_filters)
         row_pairs = _scoped_survey_row_pairs(db, current_user.username, slim=use_slim)
-        scoped_surveys = [survey for survey, _has in row_pairs]
+        scoped_surveys = _apply_record_set([survey for survey, _has in row_pairs], record_set)
         scoped_total = len(scoped_surveys)
         unassigned_assembly_count = sum(1 for s in scoped_surveys if not (s.assembly or "").strip())
         unassigned_ward_count = sum(1 for s in scoped_surveys if not (s.gba_ward or "").strip())
@@ -2718,7 +2921,8 @@ def read_surveys(
             parsed_column_filters,
         )
         filtered_ids = {s.id for s in filtered_surveys}
-        filtered_pairs = [(s, ha) for s, ha in row_pairs if s.id in filtered_ids]
+        scoped_ids = {s.id for s in scoped_surveys}
+        filtered_pairs = [(s, ha) for s, ha in row_pairs if s.id in filtered_ids and s.id in scoped_ids]
         total = len(filtered_pairs)
 
         effective_limit = total if all_records or limit == 0 else limit
@@ -2755,6 +2959,7 @@ def field_records_column_values(
     dur_min: float | None = Query(None, ge=0),
     dur_max: float | None = Query(None, ge=0),
     column_filters: str = Query(""),
+    record_set: str = Query("active"),
 ):
     from field_record_columns import distinct_column_values, parse_column_filters_json
 
@@ -2762,7 +2967,10 @@ def field_records_column_values(
     try:
         parsed_filters = parse_column_filters_json(column_filters)
         parsed_filters.pop(column, None)
-        scoped = _field_records_scope_surveys(db, current_user.username, slim=True)
+        scoped = _apply_record_set(
+            _field_records_scope_surveys(db, current_user.username, slim=True),
+            record_set,
+        )
         filtered = _filter_surveys_field_records(
             scoped,
             ward_mode,
@@ -2803,7 +3011,10 @@ def volunteer_analysis_rows(
     db: Session = SessionLocal()
     try:
         ward_map = _ward_to_assembly_name_map(db)
-        scoped = _field_records_scope_surveys(db, current_user.username, slim=True)
+        scoped = _apply_record_set(
+            _field_records_scope_surveys(db, current_user.username, slim=True),
+            "active",
+        )
         assembly_selected_list = [p.strip() for p in (assembly_selected or "").split(",") if p.strip()]
         ward_selected_list = [p.strip() for p in (ward_selected or "").split(",") if p.strip()]
 
@@ -2857,7 +3068,10 @@ def volunteer_analysis_column_values(
     db: Session = SessionLocal()
     try:
         ward_map = _ward_to_assembly_name_map(db)
-        scoped = _field_records_scope_surveys(db, current_user.username, slim=True)
+        scoped = _apply_record_set(
+            _field_records_scope_surveys(db, current_user.username, slim=True),
+            "active",
+        )
         assembly_selected_list = [p.strip() for p in (assembly_selected or "").split(",") if p.strip()]
         ward_selected_list = [p.strip() for p in (ward_selected or "").split(",") if p.strip()]
 
@@ -3073,9 +3287,7 @@ def get_survey_bootstrap(ward: str = Query(..., min_length=1)):
         booths = _sql_list_booths(db, ward_id)
         cfg = _resolve_form_config(db, assembly_no=assembly_no, ward_id=ward_id)
         source = _form_config_resolved_from(db, assembly_no=assembly_no, ward_id=ward_id)
-        questions = (
-            db.query(Question).filter(Question.ward_id == ward_id).order_by(Question.id).all()
-        )
+        questions = _ordered_ward_questions(db, ward_id)
         return SurveyBootstrapOut(
             ward=ward_out,
             assembly=assembly_out,
@@ -3422,9 +3634,18 @@ def get_ward_questions(ward_name: str):
         ward = db.query(Ward).filter(Ward.ward_name_en == ward_name).first()
         if not ward:
             raise HTTPException(status_code=404, detail="Ward not found")
-        return ward.questions
+        return _ordered_ward_questions(db, ward.id)
     finally:
         db.close()
+
+
+def _ordered_ward_questions(db: Session, ward_id: int) -> list[Question]:
+    return (
+        db.query(Question)
+        .filter(Question.ward_id == ward_id)
+        .order_by(Question.sort_order.asc().nullslast(), Question.id.asc())
+        .all()
+    )
 
 
 @app.post("/api/wards/{ward_name}/questions")
@@ -3437,11 +3658,12 @@ def update_ward_questions(ward_name: str, questions: List[QuestionCreate]):
         
         db.query(Question).filter(Question.ward_id == ward.id).delete()
         
-        for q in questions:
+        for index, q in enumerate(questions, start=1):
             new_q = Question(
                 ward_id=ward.id,
                 text=q.text,
                 options=q.options,
+                sort_order=index,
             )
             db.add(new_q)
         

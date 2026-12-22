@@ -134,6 +134,18 @@ def upload_survey_audio_bytes(audio_bytes: bytes, content_type: str = "audio/m4a
     return object_key
 
 
+def delete_audio_object(object_key: str) -> None:
+    """Delete one private audio object. Missing objects are ignored."""
+    key = (object_key or "").strip()
+    if not key or not is_configured():
+        return
+    _, BotoCoreError, ClientError = _import_boto3()
+    try:
+        _client().delete_object(Bucket=_bucket(), Key=key)
+    except (BotoCoreError, ClientError) as exc:
+        raise RuntimeError(f"S3 delete failed: {exc}") from exc
+
+
 def upload_survey_audio(audio_base64: str) -> str:
     """Upload audio bytes to S3. Returns the object key."""
     if not is_configured():

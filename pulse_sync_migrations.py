@@ -25,6 +25,10 @@ def run_pulse_sync_migrations() -> None:
         "ALTER TABLE survey.survey_responses ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMP WITHOUT TIME ZONE;",
         "ALTER TABLE survey.survey_responses ADD COLUMN IF NOT EXISTS reviewed_by VARCHAR(255);",
         "ALTER TABLE survey.survey_responses ADD COLUMN IF NOT EXISTS client_submission_id VARCHAR(64);",
+        "ALTER TABLE survey.survey_responses ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMP WITHOUT TIME ZONE;",
+        "ALTER TABLE survey.survey_responses ADD COLUMN IF NOT EXISTS deleted_by VARCHAR(255);",
+        "ALTER TABLE survey.survey_questions ADD COLUMN IF NOT EXISTS sort_order INTEGER;",
+        "UPDATE survey.survey_questions SET sort_order = id WHERE sort_order IS NULL;",
         "CREATE UNIQUE INDEX IF NOT EXISTS ix_survey_responses_client_submission_id "
         "ON survey.survey_responses (client_submission_id) WHERE client_submission_id IS NOT NULL;",
     ]
