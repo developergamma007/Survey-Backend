@@ -1543,6 +1543,7 @@ class SurveyorBoothEntryRow(BaseModel):
     booth_no: str
     booth_name: str
     entries: int
+    last_entry_at: datetime | None = None
 
 
 class SurveyorEntrySummaryOut(BaseModel):
@@ -2058,16 +2059,17 @@ def get_my_survey_entry_summary(current_user: auth.User = Depends(auth.get_curre
                 SurveyResponse.polling_station_number,
                 SurveyResponse.polling_station_name,
                 func.count(SurveyResponse.id),
+                func.max(SurveyResponse.created_at),
             )
             .filter(SurveyResponse.surveyor_mobile == mobile)
             .filter(SurveyResponse.deleted_at.is_(None))
             .group_by(SurveyResponse.polling_station_number, SurveyResponse.polling_station_name)
-            .order_by(func.count(SurveyResponse.id).desc())
+            .order_by(func.max(SurveyResponse.created_at).desc())
             .all()
         )
         summary_rows: list[SurveyorBoothEntryRow] = []
         total = 0
-        for idx, (booth_no, booth_name, count) in enumerate(rows, start=1):
+        for idx, (booth_no, booth_name, count, last_entry_at) in enumerate(rows, start=1):
             count_int = int(count or 0)
             total += count_int
             summary_rows.append(
@@ -2076,6 +2078,7 @@ def get_my_survey_entry_summary(current_user: auth.User = Depends(auth.get_curre
                     booth_no=str(booth_no or "-"),
                     booth_name=str(booth_name or "Unassigned booth"),
                     entries=count_int,
+                    last_entry_at=last_entry_at,
                 )
             )
         if not summary_rows:
