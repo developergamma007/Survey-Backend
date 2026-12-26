@@ -164,7 +164,7 @@ def _is_missing_is_active_column(exc: BaseException) -> bool:
 def _warm_catalog_column_cache() -> None:
     for table, cols in (
         ("assembly", ("assembly_name_local", "is_active")),
-        ("wards", ("ward_name_local", "is_active")),
+        ("wards", ("ward_name_local", "is_active", "form_link_enabled")),
         ("booths", ("booth_add_local", "is_active")),
     ):
         for col in cols:
@@ -304,6 +304,7 @@ def _sql_list_wards(
 ) -> list[WardOut]:
     local_sel = ", ward_name_local" if _db_has_column("wards", "ward_name_local") else ""
     active_sel = ", is_active" if _db_has_column("wards", "is_active") else ""
+    link_sel = ", form_link_enabled" if _db_has_column("wards", "form_link_enabled") else ""
     active_clause = "" if include_inactive else _sql_active_clause("wards")
     extra = ""
     params: dict = {}
@@ -313,7 +314,7 @@ def _sql_list_wards(
     rows = db.execute(
         text(
             f"""
-            SELECT id, ward_name_en, assembly_no{local_sel}{active_sel}
+            SELECT id, ward_name_en, assembly_no{local_sel}{active_sel}{link_sel}
             FROM wards
             WHERE ward_name_en IS NOT NULL{active_clause}{extra}
             ORDER BY ward_name_en
@@ -328,6 +329,9 @@ def _sql_list_wards(
         if active_sel:
             raw = row.get("is_active")
             is_active = raw in (None, True, 1, "1", "t", "true")
+        form_link_enabled = True
+        if link_sel:
+            form_link_enabled = _catalog_row_is_active(row.get("form_link_enabled"))
         out.append(
             WardOut(
                 id=int(row["id"]),
@@ -335,6 +339,7 @@ def _sql_list_wards(
                 ward_name_local=row.get("ward_name_local") if local_sel else None,
                 assembly_no=int(asm) if asm is not None else None,
                 is_active=is_active,
+                form_link_enabled=form_link_enabled,
             )
         )
     return out
@@ -679,9 +684,14 @@ class WardOut(BaseModel):
     ward_name_local: str | None = None
     assembly_no: int | None = None
     is_active: bool | None = None
+    form_link_enabled: bool | None = None
 
     class Config:
         from_attributes = True
+
+
+class FormLinkUpdate(BaseModel):
+    enabled: bool
 
 
 class DeactivatePreviewOut(BaseModel):
@@ -2123,6 +2133,8 @@ def delete_responses_bulk(
     current_user: auth.User = Depends(auth.require_responses_admin),
 ):
     _assert_can_mutate_responses(current_user.username)
+    if len(payload.ids) > 1 and not auth.is_platform_responses_admin(current_user.username):
+        raise HTTPException(status_code=403, detail="Bulk delete is limited to the platform admin account.")
     if not payload.ids:
         return {"deleted": 0}
     db: Session = SessionLocal()
@@ -2205,6 +2217,8 @@ def patch_responses_review_bulk(
     current_user: auth.User = Depends(auth.require_responses_admin),
 ):
     _assert_can_mutate_responses(current_user.username)
+    if not auth.is_platform_responses_admin(current_user.username):
+        raise HTTPException(status_code=403, detail="Bulk review is limited to the platform admin account.")
     status_val = payload.review_status.strip().lower()
     if status_val not in {"pending", "approved", "rejected"}:
         raise HTTPException(status_code=400, detail="Invalid review_status")
@@ -2314,6 +2328,57 @@ def deactivate_assembly(
     except Exception as exc:
         db.rollback()
         raise HTTPException(status_code=500, detail=f"Could not deactivate assembly: {exc}") from exc
+    finally:
+        db.close()
+
+
+@app.patch("/api/assemblies/{assembly_no}/activate")
+def activate_assembly(
+    assembly_no: int,
+    current_user: auth.User = Depends(auth.require_responses_admin),
+):
+    _assert_can_mutate_responses(current_user.username)
+    _assert_assembly_in_admin_scope(current_user.username, assembly_no)
+    db: Session = SessionLocal()
+    try:
+        row = db.query(Assembly).filter(Assembly.assembly_no == assembly_no).first()
+        if not row:
+            raise HTTPException(status_code=404, detail="Assembly not found")
+        if not _db_has_column("assembly", "is_active"):
+            raise HTTPException(
+                status_code=501,
+                detail="Re-activate is not available until is_active is migrated on assembly.",
+            )
+        _set_catalog_row_active(db, "assembly", "assembly_no", assembly_no, active=True)
+        if _db_has_column("wards", "is_active"):
+            db.execute(
+                text("UPDATE wards SET is_active = :active_val WHERE assembly_no = :assembly_no"),
+                {
+                    "active_val": _catalog_is_active_db_value("wards", True),
+                    "assembly_no": assembly_no,
+                },
+            )
+        if _db_has_column("booths", "is_active"):
+            db.execute(
+                text(
+                    """
+                    UPDATE booths SET is_active = :active_val
+                    WHERE ward_id IN (SELECT id FROM wards WHERE assembly_no = :assembly_no)
+                    """
+                ),
+                {
+                    "active_val": _catalog_is_active_db_value("booths", True),
+                    "assembly_no": assembly_no,
+                },
+            )
+        db.commit()
+        return {"ok": True, "assembly_no": assembly_no}
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"Could not re-activate assembly: {exc}") from exc
     finally:
         db.close()
 
@@ -2513,6 +2578,112 @@ def deactivate_ward(
     except Exception as exc:
         db.rollback()
         raise HTTPException(status_code=500, detail=f"Could not deactivate ward: {exc}") from exc
+    finally:
+        db.close()
+
+
+def _assembly_is_active(db: Session, assembly_no: int | None) -> bool:
+    if assembly_no is None or not _db_has_column("assembly", "is_active"):
+        return True
+    row = db.execute(
+        text("SELECT is_active FROM assembly WHERE assembly_no = :assembly_no"),
+        {"assembly_no": assembly_no},
+    ).first()
+    if row is None:
+        return True
+    return _catalog_row_is_active(row[0])
+
+
+def _ward_form_link_enabled(db: Session, ward_id: int) -> bool:
+    if not _db_has_column("wards", "form_link_enabled"):
+        return True
+    row = db.execute(
+        text("SELECT form_link_enabled FROM wards WHERE id = :id"),
+        {"id": ward_id},
+    ).first()
+    if row is None:
+        return True
+    return _catalog_row_is_active(row[0])
+
+
+@app.patch("/api/wards/{ward_id}/activate")
+def activate_ward(
+    ward_id: int,
+    current_user: auth.User = Depends(auth.require_responses_admin),
+):
+    _assert_can_mutate_responses(current_user.username)
+    db: Session = SessionLocal()
+    try:
+        row = db.query(Ward).filter(Ward.id == ward_id).first()
+        if not row:
+            raise HTTPException(status_code=404, detail="Ward not found")
+        if row.assembly_no is not None:
+            _assert_assembly_in_admin_scope(current_user.username, row.assembly_no)
+        if not _db_has_column("wards", "is_active"):
+            raise HTTPException(
+                status_code=501,
+                detail="Re-activate is not available until is_active is migrated on wards.",
+            )
+        if row.assembly_no is not None and not _assembly_is_active(db, row.assembly_no):
+            _set_catalog_row_active(db, "assembly", "assembly_no", row.assembly_no, active=True)
+        _set_catalog_row_active(db, "wards", "id", ward_id, active=True)
+        if _db_has_column("booths", "is_active"):
+            db.execute(
+                text("UPDATE booths SET is_active = :active_val WHERE ward_id = :ward_id"),
+                {
+                    "active_val": _catalog_is_active_db_value("booths", True),
+                    "ward_id": ward_id,
+                },
+            )
+        db.commit()
+        return {"ok": True, "ward_id": ward_id}
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"Could not re-activate ward: {exc}") from exc
+    finally:
+        db.close()
+
+
+@app.patch("/api/wards/{ward_id}/form-link")
+def set_ward_form_link(
+    ward_id: int,
+    payload: FormLinkUpdate,
+    current_user: auth.User = Depends(auth.require_responses_admin),
+):
+    _assert_can_mutate_responses(current_user.username)
+    db: Session = SessionLocal()
+    try:
+        row = db.query(Ward).filter(Ward.id == ward_id).first()
+        if not row:
+            raise HTTPException(status_code=404, detail="Ward not found")
+        if row.assembly_no is not None:
+            _assert_assembly_in_admin_scope(current_user.username, row.assembly_no)
+        if not _db_has_column("wards", "form_link_enabled"):
+            raise HTTPException(
+                status_code=501,
+                detail="Form link enable/disable is not available until form_link_enabled is migrated on wards.",
+            )
+        link_type = _db_column_data_type("wards", "form_link_enabled")
+        enabled_val = (
+            (1 if payload.enabled else 0)
+            if link_type in {"integer", "smallint", "bigint"}
+            else payload.enabled
+        )
+        db.execute(
+            text("UPDATE wards SET form_link_enabled = :enabled WHERE id = :id"),
+            {"enabled": enabled_val, "id": ward_id},
+        )
+        db.commit()
+        return {"ok": True, "ward_id": ward_id, "form_link_enabled": payload.enabled}
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"Could not update form link: {exc}") from exc
     finally:
         db.close()
 
@@ -3269,8 +3440,12 @@ def get_survey_bootstrap(ward: str = Query(..., min_length=1)):
             )
 
         ward_id = int(ward_row["id"])
+        if not _ward_form_link_enabled(db, ward_id):
+            raise HTTPException(status_code=403, detail="This survey form link is disabled.")
         asm_no = ward_row.get("assembly_no")
         assembly_no = int(asm_no) if asm_no is not None else None
+        if assembly_no is not None and not _assembly_is_active(db, assembly_no):
+            raise HTTPException(status_code=403, detail="This survey form link is disabled.")
         local_sel = bool(_db_has_column("wards", "ward_name_local"))
         active_sel = bool(_db_has_column("wards", "is_active"))
         is_active = None
@@ -3455,6 +3630,8 @@ async def create_survey(
                 ).first()
                 if active_row is not None and active_row[0] in (0, False):
                     raise HTTPException(status_code=400, detail="This ward is inactive.")
+            if ward_row and not _ward_form_link_enabled(db, ward_row.id):
+                raise HTTPException(status_code=400, detail="This survey form link is disabled.")
         if payload.clientSubmissionId:
             existing = (
                 db.query(SurveyResponse)
