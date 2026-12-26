@@ -25,3 +25,12 @@ def test_field_supervisor_permissions(monkeypatch):
     assert auth.field_record_view_mode("sup@test.io") == "supervisor"
     assert not auth.can_delete_responses("sup@test.io")
     assert not auth.can_download_csv("sup@test.io")
+
+
+def test_access_token_expiry_by_role_and_client(monkeypatch):
+    monkeypatch.setattr(auth, "is_platform_responses_admin", lambda u: u == "admin@test.io")
+    assert auth.access_token_expire_minutes("admin@test.io") == 60 * 24 * 30
+    assert auth.access_token_expire_minutes("sup@test.io", "mobile") == 60 * 24 * 30
+    assert auth.access_token_expire_minutes("admin@test.io", "web") == 60 * 24 * 10
+    assert auth.access_token_expire_minutes("sup@test.io", "web") == 60 * 24
+    assert auth.access_token_expire_minutes("surveyor_ravi_9999999999", "web") == 60 * 24

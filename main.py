@@ -7,7 +7,7 @@ import re
 from datetime import datetime, timedelta
 from typing import List
 
-from fastapi import FastAPI, Depends, File, HTTPException, Query, UploadFile, status
+from fastapi import FastAPI, Depends, File, Header, HTTPException, Query, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.gzip import GZipMiddleware
 from pathlib import Path
@@ -1291,7 +1291,10 @@ async def health_check():
     return {"status": "ok"}
 
 
-async def _issue_access_token(form_data: OAuth2PasswordRequestForm) -> auth.Token:
+async def _issue_access_token(
+    form_data: OAuth2PasswordRequestForm,
+    client: str | None = None,
+) -> auth.Token:
     user = auth.authenticate_user(auth.fake_users_db, form_data.username, form_data.password)
     if not user:
         raise HTTPException(
@@ -1299,7 +1302,7 @@ async def _issue_access_token(form_data: OAuth2PasswordRequestForm) -> auth.Toke
             detail="Incorrect username or password",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    access_token_expires = timedelta(minutes=auth.ACCESS_TOKEN_EXPIRE_MINUTES)
+    access_token_expires = timedelta(minutes=auth.access_token_expire_minutes(user.username, client))
     access_token = auth.create_access_token(
         data={"sub": user.username}, expires_delta=access_token_expires
     )
@@ -1308,8 +1311,11 @@ async def _issue_access_token(form_data: OAuth2PasswordRequestForm) -> auth.Toke
 
 @app.post("/token", response_model=auth.Token)
 @app.post("/api/token", response_model=auth.Token)
-async def login_for_access_token(form_data: OAuth2PasswordRequestForm = Depends()):
-    return await _issue_access_token(form_data)
+async def login_for_access_token(
+    form_data: OAuth2PasswordRequestForm = Depends(),
+    x_survey_client: str | None = Header(default=None, alias="X-Survey-Client"),
+):
+    return await _issue_access_token(form_data, x_survey_client)
 
 
 @app.get("/api/me", response_model=auth.UserProfile)
@@ -1453,7 +1459,10 @@ class SurveyorLoginIn(BaseModel):
 
 
 @app.post("/api/surveyor/login", response_model=auth.Token)
-def surveyor_login(payload: SurveyorLoginIn):
+def surveyor_login(
+    payload: SurveyorLoginIn,
+    x_survey_client: str | None = Header(default=None, alias="X-Survey-Client"),
+):
     if auth.is_blocked_surveyor_identity(payload.display_name, payload.mobile):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -1465,7 +1474,7 @@ def surveyor_login(payload: SurveyorLoginIn):
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Enter a valid surveyor name and 10-digit number",
         )
-    access_token_expires = timedelta(minutes=auth.ACCESS_TOKEN_EXPIRE_MINUTES)
+    access_token_expires = timedelta(minutes=auth.access_token_expire_minutes(user.username, x_survey_client))
     access_token = auth.create_access_token(
         data={"sub": user.username}, expires_delta=access_token_expires
     )

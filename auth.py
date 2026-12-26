@@ -20,7 +20,10 @@ load_dotenv()
 # Configuration
 SECRET_KEY = os.getenv("SECRET_KEY", "09d25e094faa6ca2556c818166b7a9563b93f7099f6f0f4caa6cf63b88e8d3e7")
 ALGORITHM = "HS256"
-ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24 * 30  # 30 days — cleared on manual logout client-side
+APK_ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24 * 30  # APK and other non-web clients keep 30 days
+WEB_ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24  # website: 1 day for surveyors and non-platform admins
+PLATFORM_ADMIN_WEB_ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24 * 10  # website: 10 days for platform admin
+ACCESS_TOKEN_EXPIRE_MINUTES = APK_ACCESS_TOKEN_EXPIRE_MINUTES
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="token")
 oauth2_scheme_optional = OAuth2PasswordBearer(tokenUrl="token", auto_error=False)
@@ -494,6 +497,19 @@ def get_or_create_surveyor(display_name: str, mobile: str) -> UserInDB | None:
 
 def authenticate_surveyor(display_name: str, mobile: str) -> UserInDB | None:
     return get_or_create_surveyor(display_name, mobile)
+
+
+def is_web_login_client(client: str | None) -> bool:
+    return (client or "").strip().lower() == "web"
+
+
+def access_token_expire_minutes(username: str | None, client: str | None = None) -> int:
+    if not is_web_login_client(client):
+        return APK_ACCESS_TOKEN_EXPIRE_MINUTES
+    if is_platform_responses_admin(username):
+        return PLATFORM_ADMIN_WEB_ACCESS_TOKEN_EXPIRE_MINUTES
+    return WEB_ACCESS_TOKEN_EXPIRE_MINUTES
+
 
 def create_access_token(data: dict, expires_delta: Union[timedelta, None] = None):
     to_encode = data.copy()
